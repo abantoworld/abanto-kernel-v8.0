@@ -1,0 +1,8 @@
+[package]
+name = "sample-videoplayer-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abanto-abi = { path = "../abanto-abi" }

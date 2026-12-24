@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/abanto-abi",
+    "crates/abanto-kernel",
+    "crates/abanto-os",
+    "crates/asutra-gui",
+    "crates/abanto-bios-boot",
+    "crates/abanto-uefi-boot",
+    "crates/sample-audio-driver",
+    "crates/abantofs-v24",
+    "crates/sample-videoplayer-app",
+    "crates/sample-firefox-app",
+    "crates/driver-ata-ahci",
+    "crates/driver-acpi-power",
+    "crates/driver-netstack",
+    "crates/driver-ps2-mouse",
+    "crates/driver-usb-hid",
+    "crates/driver-hybrid-input",
+    "crates/app-chrome",
+    "crates/app-keyboard",
+]
+
+[workspace.package]
+version = "8.0.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["ABANTO Systems Architecture"]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "none"

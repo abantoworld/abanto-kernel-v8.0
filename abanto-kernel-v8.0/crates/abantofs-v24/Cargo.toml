@@ -1,0 +1,12 @@
+[package]
+name = "abantofs-v24"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+v2 = []
+
+[dependencies]
+abanto-abi = { path = "../abanto-abi" }

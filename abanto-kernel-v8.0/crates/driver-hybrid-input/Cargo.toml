@@ -1,0 +1,16 @@
+[package]
+name = "driver-hybrid-input"
+version = "8.0.0"
+edition = "2021"
+
+[lib]
+name = "driver_hybrid_input"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "driver-hybrid-input"
+path = "src/main.rs"
+
+[dependencies]
+abanto-abi = { path = "../abanto-abi" }
