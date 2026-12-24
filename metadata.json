@@ -1,0 +1,5 @@
+{
+  "name": "ABANTO-KERNEL v8.0",
+  "description": "Web-based interactive simulation of the ABANTO-KERNEL v8.0 formally verified hybrid OS, featuring ASUTRA-GUI Aero Glass desktop, AbantoFS v24/v30 VFS, APM hot-swap module manager, and Ring-3 sandboxed apps.",
+  "requestFramePermissions": []
+}
