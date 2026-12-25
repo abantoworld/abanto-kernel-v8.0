@@ -71,6 +71,15 @@ struct HidEndpointBinding {
     slot_id: u8,
     dci: u8,
     kind: HidDeviceKind,
+    mps: u16,
+    has_wheel: bool,
+    report_id_prefix: bool,
+    abs_min_x: i32,
+    abs_max_x: i32,
+    abs_min_y: i32,
+    abs_max_y: i32,
+    last_abs_x: i16,
+    last_abs_y: i16,
     tr_ring_phys: u64,
     tr_enq: usize,
     tr_cycle: u32,
@@ -86,6 +95,15 @@ impl HidEndpointBinding {
         slot_id: 0,
         dci: 0,
         kind: HidDeviceKind::None,
+        mps: 8,
+        has_wheel: false,
+        report_id_prefix: false,
+        abs_min_x: 0,
+        abs_max_x: 32767,
+        abs_min_y: 0,
+        abs_max_y: 32767,
+        last_abs_x: -1,
+        last_abs_y: -1,
         tr_ring_phys: 0,
         tr_enq: 0,
         tr_cycle: 1,
@@ -500,89 +518,176 @@ impl XhciController {
             return;
         }
 
-        // 3. Control Transfer: GET_DESCRIPTOR (Configuration, index 0, 64 bytes)
+        // 3. Control Transfer: GET_DESCRIPTOR (Configuration, index 0, up to 255 bytes)
         let mut ep0_enq = 0usize;
-        if !self.control_get_descriptor(slot_id, ep0_ring_phys, &mut ep0_enq, 2, 0, 64, desc_buf_phys) {
+        if !self.control_get_descriptor(slot_id, ep0_ring_phys, &mut ep0_enq, 2, 0, 255, desc_buf_phys) {
             return;
         }
 
-        // Parse USB Configuration Descriptor to locate Boot HID Interface & Interrupt IN Endpoint
-        let (hid_kind, ep_addr, mps, interval) = parse_usb_hid_config(hhdm + desc_buf_phys);
-        if hid_kind == HidDeviceKind::None || ep_addr == 0 {
+        // Parse USB Configuration Descriptor to locate all HID interfaces (Keyboard, Mouse, Tablet/Touchpad)
+        let ifaces = parse_usb_hid_configs(hhdm + desc_buf_phys);
+        let mut found_any = false;
+        for iface in &ifaces {
+            if iface.active {
+                found_any = true;
+                break;
+            }
+        }
+        if !found_any {
             return;
         }
 
         // Set Configuration 1 (bmRequestType=0x00, bRequest=9, wValue=1)
         let _ = self.control_set_config(slot_id, ep0_ring_phys, &mut ep0_enq, 1);
 
-        // Allocate Interrupt IN Transfer Ring + 64-byte HID report buffer
-        let Some(intr_ring_phys) = alloc_frame() else {
+        let Some(rpt_desc_phys) = alloc_frame() else {
             return;
         };
-        let Some(report_phys) = alloc_frame() else {
-            return;
-        };
-        unsafe {
-            let intr_ring = (hhdm + intr_ring_phys) as *mut XhciTrb;
-            core::ptr::write_volatile(
-                intr_ring.add(RING_TRBS - 1),
-                XhciTrb {
-                    param: intr_ring_phys,
-                    status: 0,
-                    control: (TRB_TYPE_LINK << 10) | (1 << 1) | 1,
-                },
+
+        for iface in ifaces.iter() {
+            if !iface.active || self.hid_count >= self.hid_devices.len() {
+                continue;
+            }
+
+            let mut kind = iface.kind;
+            let mut has_wheel = iface.protocol == 2 || iface.protocol == 0;
+            let mut report_id_prefix = false;
+            let mut abs_min_x = 0i32;
+            let mut abs_max_x = 32767i32;
+            let mut abs_min_y = 0i32;
+            let mut abs_max_y = 32767i32;
+
+            // For Report-Protocol HID devices (protocol == 0: QEMU usb-tablet, USB touchpads, non-boot mice),
+            // inspect the HID Report Descriptor (0x22) to disambiguate Absolute Tablet vs Relative Mouse & Report ID.
+            if iface.protocol == 0 && iface.report_desc_len > 0 {
+                let rlen = iface.report_desc_len.min(512);
+                unsafe { core::ptr::write_bytes((hhdm + rpt_desc_phys) as *mut u8, 0, 512) };
+                if self.control_get_hid_report_desc(
+                    slot_id,
+                    ep0_ring_phys,
+                    &mut ep0_enq,
+                    iface.iface_num,
+                    rlen,
+                    rpt_desc_phys,
+                ) {
+                    let desc_slice = unsafe {
+                        core::slice::from_raw_parts((hhdm + rpt_desc_phys) as *const u8, rlen as usize)
+                    };
+                    if let Some(prof) = parse_hid_report_descriptor(desc_slice) {
+                        kind = prof.kind;
+                        has_wheel = prof.has_wheel;
+                        report_id_prefix = prof.report_id_prefix;
+                        abs_min_x = prof.abs_min_x;
+                        abs_max_x = prof.abs_max_x;
+                        abs_min_y = prof.abs_min_y;
+                        abs_max_y = prof.abs_max_y;
+                    }
+                }
+            }
+
+            if kind == HidDeviceKind::None {
+                continue;
+            }
+
+            let Some(intr_ring_phys) = alloc_frame() else {
+                break;
+            };
+            let Some(report_phys) = alloc_frame() else {
+                break;
+            };
+            unsafe {
+                let intr_ring = (hhdm + intr_ring_phys) as *mut XhciTrb;
+                core::ptr::write_volatile(
+                    intr_ring.add(RING_TRBS - 1),
+                    XhciTrb {
+                        param: intr_ring_phys,
+                        status: 0,
+                        control: (TRB_TYPE_LINK << 10) | (1 << 1) | 1,
+                    },
+                );
+            }
+
+            // DCI for Interrupt IN endpoint `ep_num` = ep_num * 2 + 1
+            let ep_num = iface.ep_addr & 0x0F;
+            let dci = ep_num * 2 + 1;
+            let mps = iface.mps.clamp(8, 64);
+            let interval_enc: u32 = if speed_id == 3 || speed_id == 4 || speed_id == 5 {
+                (iface.interval.saturating_sub(1)).clamp(1, 10) as u32
+            } else {
+                6 // 8ms (2^6 * 125us) for Low/Full-Speed Interrupt IN
+            };
+
+            unsafe {
+                core::ptr::write_bytes((hhdm + in_ctx_phys) as *mut u8, 0, 4096);
+                let in_ctx = (hhdm + in_ctx_phys) as *mut u32;
+                core::ptr::write_volatile(in_ctx.add(1), 1 | (1u32 << dci)); // Add Slot + Interrupt IN EP
+
+                let slot_ctx = (hhdm + in_ctx_phys + cs as u64) as *mut u32;
+                core::ptr::write_volatile(slot_ctx, ((speed_id as u32) << 20) | ((dci as u32) << 27));
+                core::ptr::write_volatile(slot_ctx.add(1), (root_port as u32) << 16);
+
+                let ep_ctx = (hhdm + in_ctx_phys + ((dci as usize + 1) * cs) as u64) as *mut u32;
+                // EPType = 7 (Interrupt IN), Interval, MaxPacketSize, CErr=3
+                core::ptr::write_volatile(ep_ctx, interval_enc << 16);
+                core::ptr::write_volatile(ep_ctx.add(1), ((mps as u32) << 16) | (7 << 3) | (3 << 1));
+                core::ptr::write_volatile(ep_ctx.add(2), (intr_ring_phys as u32) | 1);
+                core::ptr::write_volatile(ep_ctx.add(3), (intr_ring_phys >> 32) as u32);
+                core::ptr::write_volatile(ep_ctx.add(4), mps as u32); // Average TRB Length
+            }
+
+            self.enqueue_cmd(XhciTrb {
+                param: in_ctx_phys,
+                status: 0,
+                control: (TRB_TYPE_CONFIGURE_ENDPOINT << 10) | ((slot_id as u32) << 24),
+            });
+            let Some((cfg_cc, _)) = self.wait_command_completion() else {
+                continue;
+            };
+            if cfg_cc != 1 {
+                continue;
+            }
+
+            let mut binding = HidEndpointBinding {
+                active: true,
+                slot_id,
+                dci,
+                kind,
+                mps,
+                has_wheel,
+                report_id_prefix,
+                abs_min_x,
+                abs_max_x,
+                abs_min_y,
+                abs_max_y,
+                last_abs_x: -1,
+                last_abs_y: -1,
+                tr_ring_phys: intr_ring_phys,
+                tr_enq: 0,
+                tr_cycle: 1,
+                report_buf_phys: report_phys,
+                prev_keys: [0; 6],
+                prev_mods: 0,
+                prev_buttons: 0,
+            };
+            self.arm_hid_interrupt_trb(&mut binding);
+            let kstr = match kind {
+                HidDeviceKind::Keyboard => "Keyboard",
+                HidDeviceKind::Mouse => "Mouse",
+                HidDeviceKind::Tablet => "Tablet",
+                HidDeviceKind::None => "None",
+            };
+            crate::kprintln!(
+                "[xHCI] Bound USB HID {} (port={}, slot={}, dci={}, mps={}, proto={})",
+                kstr,
+                root_port,
+                slot_id,
+                dci,
+                mps,
+                iface.protocol
             );
+            self.hid_devices[self.hid_count] = binding;
+            self.hid_count += 1;
         }
-
-        // DCI for Interrupt IN endpoint `ep_num` = ep_num * 2 + 1
-        let ep_num = ep_addr & 0x0F;
-        let dci = ep_num * 2 + 1;
-        unsafe {
-            core::ptr::write_bytes((hhdm + in_ctx_phys) as *mut u8, 0, 4096);
-            let in_ctx = (hhdm + in_ctx_phys) as *mut u32;
-            core::ptr::write_volatile(in_ctx.add(1), 1 | (1u32 << dci)); // Add Slot + Interrupt IN EP
-
-            let slot_ctx = (hhdm + in_ctx_phys + cs as u64) as *mut u32;
-            core::ptr::write_volatile(slot_ctx, ((speed_id as u32) << 20) | ((dci as u32) << 27));
-            core::ptr::write_volatile(slot_ctx.add(1), (root_port as u32) << 16);
-
-            let ep_ctx = (hhdm + in_ctx_phys + ((dci as usize + 1) * cs) as u64) as *mut u32;
-            // EPType = 7 (Interrupt IN), Interval, MaxPacketSize, CErr=3
-            core::ptr::write_volatile(ep_ctx, ((interval as u32).clamp(1, 10)) << 16);
-            core::ptr::write_volatile(ep_ctx.add(1), ((mps as u32).max(8) << 16) | (7 << 3) | (3 << 1));
-            core::ptr::write_volatile(ep_ctx.add(2), (intr_ring_phys as u32) | 1);
-            core::ptr::write_volatile(ep_ctx.add(3), (intr_ring_phys >> 32) as u32);
-            core::ptr::write_volatile(ep_ctx.add(4), 8); // Average TRB Length = 8 bytes
-        }
-
-        self.enqueue_cmd(XhciTrb {
-            param: in_ctx_phys,
-            status: 0,
-            control: (TRB_TYPE_CONFIGURE_ENDPOINT << 10) | ((slot_id as u32) << 24),
-        });
-        let Some((cfg_cc, _)) = self.wait_command_completion() else {
-            return;
-        };
-        if cfg_cc != 1 {
-            return;
-        }
-
-        let mut binding = HidEndpointBinding {
-            active: true,
-            slot_id,
-            dci,
-            kind: hid_kind,
-            tr_ring_phys: intr_ring_phys,
-            tr_enq: 0,
-            tr_cycle: 1,
-            report_buf_phys: report_phys,
-            prev_keys: [0; 6],
-            prev_mods: 0,
-            prev_buttons: 0,
-        };
-        self.arm_hid_interrupt_trb(&mut binding);
-        self.hid_devices[self.hid_count] = binding;
-        self.hid_count += 1;
     }
 
     fn control_get_descriptor(
@@ -595,15 +700,65 @@ impl XhciController {
         len: u16,
         buf_phys: u64,
     ) -> bool {
+        self.control_in_request(
+            slot_id,
+            ep0_ring_phys,
+            ep0_enq,
+            0x80,
+            6,
+            ((desc_type as u16) << 8) | (desc_idx as u16),
+            0,
+            len,
+            buf_phys,
+        )
+    }
+
+    fn control_get_hid_report_desc(
+        &mut self,
+        slot_id: u8,
+        ep0_ring_phys: u64,
+        ep0_enq: &mut usize,
+        iface_num: u8,
+        len: u16,
+        buf_phys: u64,
+    ) -> bool {
+        self.control_in_request(
+            slot_id,
+            ep0_ring_phys,
+            ep0_enq,
+            0x81,
+            6,
+            0x2200,
+            iface_num as u16,
+            len,
+            buf_phys,
+        )
+    }
+
+    fn control_in_request(
+        &mut self,
+        slot_id: u8,
+        ep0_ring_phys: u64,
+        ep0_enq: &mut usize,
+        bm_req_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        len: u16,
+        buf_phys: u64,
+    ) -> bool {
+        if *ep0_enq + 4 >= RING_TRBS - 1 {
+            return false;
+        }
         let hhdm = hhdm_offset();
         let ring = (hhdm + ep0_ring_phys) as *mut XhciTrb;
-        let setup_pkt: u64 = 0x80
-            | (6u64 << 8)
-            | (((desc_type as u64) << 8 | (desc_idx as u64)) << 16)
+        let setup_pkt: u64 = (bm_req_type as u64)
+            | ((b_request as u64) << 8)
+            | ((w_value as u64) << 16)
+            | ((w_index as u64) << 32)
             | ((len as u64) << 48);
 
         unsafe {
-            // Setup Stage (TRT=3: IN Data Stage)
             core::ptr::write_volatile(
                 ring.add(*ep0_enq),
                 XhciTrb {
@@ -614,7 +769,6 @@ impl XhciController {
             );
             *ep0_enq += 1;
 
-            // Data Stage (DIR=1 IN)
             core::ptr::write_volatile(
                 ring.add(*ep0_enq),
                 XhciTrb {
@@ -625,7 +779,6 @@ impl XhciController {
             );
             *ep0_enq += 1;
 
-            // Status Stage (DIR=0 OUT + IOC)
             core::ptr::write_volatile(
                 ring.add(*ep0_enq),
                 XhciTrb {
@@ -646,7 +799,7 @@ impl XhciController {
                 self.advance_erdp();
                 if ev.trb_type() == TRB_TYPE_TRANSFER_EVENT {
                     let cc = (ev.status >> 24) & 0xFF;
-                    return cc == 1 || cc == 13; // Success or Short Packet
+                    return cc == 1 || cc == 13;
                 }
             }
             core::hint::spin_loop();
@@ -696,13 +849,14 @@ impl XhciController {
     fn arm_hid_interrupt_trb(&self, dev: &mut HidEndpointBinding) {
         let hhdm = hhdm_offset();
         let ring = (hhdm + dev.tr_ring_phys) as *mut XhciTrb;
+        let transfer_len = (dev.mps as u32).clamp(8, 64);
         unsafe {
             core::ptr::write_volatile(
                 ring.add(dev.tr_enq),
                 XhciTrb {
                     param: dev.report_buf_phys,
-                    status: 8, // 8-byte Boot HID report
-                    control: (TRB_TYPE_NORMAL << 10) | (1 << 5) | (dev.tr_cycle & 1),
+                    status: transfer_len,
+                    control: (TRB_TYPE_NORMAL << 10) | (1 << 2) | (1 << 5) | (dev.tr_cycle & 1),
                 },
             );
             dev.tr_enq += 1;
@@ -731,6 +885,7 @@ impl XhciController {
             }
             self.advance_erdp();
             if ev.trb_type() == TRB_TYPE_TRANSFER_EVENT {
+                let cc = (ev.status >> 24) & 0xFF;
                 let slot_id = ((ev.control >> 24) & 0xFF) as u8;
                 let ep_id = ((ev.control >> 16) & 0x1F) as u8;
                 for i in 0..self.hid_count {
@@ -739,7 +894,9 @@ impl XhciController {
                         && self.hid_devices[i].dci == ep_id
                     {
                         let mut dev = self.hid_devices[i];
-                        decode_hid_report(&mut dev, hhdm);
+                        if cc == 1 || cc == 13 {
+                            decode_hid_report(&mut dev, hhdm);
+                        }
                         self.arm_hid_interrupt_trb(&mut dev);
                         self.hid_devices[i] = dev;
                         count += 1;
@@ -752,40 +909,260 @@ impl XhciController {
     }
 }
 
-fn parse_usb_hid_config(buf_virt: u64) -> (HidDeviceKind, u8, u16, u8) {
-    let bytes = unsafe { core::slice::from_raw_parts(buf_virt as *const u8, 64) };
+#[derive(Copy, Clone)]
+struct ParsedUsbHidIface {
+    active: bool,
+    iface_num: u8,
+    protocol: u8,
+    kind: HidDeviceKind,
+    ep_addr: u8,
+    mps: u16,
+    interval: u8,
+    report_desc_len: u16,
+}
+
+impl ParsedUsbHidIface {
+    const EMPTY: Self = Self {
+        active: false,
+        iface_num: 0,
+        protocol: 0,
+        kind: HidDeviceKind::None,
+        ep_addr: 0,
+        mps: 8,
+        interval: 10,
+        report_desc_len: 0,
+    };
+}
+
+fn parse_usb_hid_configs(buf_virt: u64) -> [ParsedUsbHidIface; 4] {
+    let bytes = unsafe { core::slice::from_raw_parts(buf_virt as *const u8, 255) };
+    let total_len = if bytes.len() >= 4 && bytes[1] == 2 {
+        (u16::from_le_bytes([bytes[2], bytes[3]]) as usize).clamp(9, bytes.len())
+    } else {
+        bytes.len()
+    };
+    let cfg = &bytes[..total_len];
+
+    let mut out = [ParsedUsbHidIface::EMPTY; 4];
+    let mut out_cnt = 0usize;
+    let mut cur = ParsedUsbHidIface::EMPTY;
+    let mut in_hid = false;
     let mut i = 0usize;
-    let mut current_kind = HidDeviceKind::None;
-    while i + 2 <= bytes.len() {
-        let len = bytes[i] as usize;
-        if len < 2 || i + len > bytes.len() {
+
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() {
             break;
         }
-        let desc_type = bytes[i + 1];
+        let desc_type = cfg[i + 1];
         if desc_type == 4 && len >= 9 {
-            // Interface Descriptor: Class=0x03 (HID), SubClass=0x01 (Boot), Protocol 1=Kbd, 2=Mouse, 0=Tablet
-            if bytes[i + 5] == 0x03 {
-                current_kind = match bytes[i + 7] {
+            // Interface Descriptor: Class=0x03 (HID), Protocol 1=Kbd, 2=Mouse, 0=Tablet/Report
+            if cfg[i + 5] == 0x03 {
+                let proto = cfg[i + 7];
+                let kind = match proto {
                     1 => HidDeviceKind::Keyboard,
                     2 => HidDeviceKind::Mouse,
                     0 => HidDeviceKind::Tablet,
                     _ => HidDeviceKind::None,
                 };
+                in_hid = kind != HidDeviceKind::None;
+                cur = ParsedUsbHidIface {
+                    active: false,
+                    iface_num: cfg[i + 2],
+                    protocol: proto,
+                    kind,
+                    ep_addr: 0,
+                    mps: 8,
+                    interval: 10,
+                    report_desc_len: 0,
+                };
             } else {
-                current_kind = HidDeviceKind::None;
+                in_hid = false;
             }
-        } else if desc_type == 5 && len >= 7 && current_kind != HidDeviceKind::None {
-            // Endpoint Descriptor: bEndpointAddress bit 7 = IN
-            let ep_addr = bytes[i + 2];
-            if (ep_addr & 0x80) != 0 {
-                let mps = u16::from_le_bytes([bytes[i + 4], bytes[i + 5]]);
-                let interval = bytes[i + 6];
-                return (current_kind, ep_addr, mps, interval);
+        } else if desc_type == 0x21 && in_hid && len >= 9 {
+            if cfg[i + 6] == 0x22 {
+                cur.report_desc_len = u16::from_le_bytes([cfg[i + 7], cfg[i + 8]]);
+            }
+        } else if desc_type == 5 && in_hid && len >= 7 {
+            let ep_addr = cfg[i + 2];
+            let attrs = cfg[i + 3];
+            if (ep_addr & 0x80) != 0 && (attrs & 0x03) == 3 {
+                cur.ep_addr = ep_addr;
+                cur.mps = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]).clamp(4, 64);
+                cur.interval = cfg[i + 6].max(1);
+                cur.active = true;
+                if out_cnt < out.len() {
+                    out[out_cnt] = cur;
+                    out_cnt += 1;
+                }
+                in_hid = false;
             }
         }
         i += len;
     }
-    (HidDeviceKind::None, 0, 0, 0)
+    out
+}
+
+#[derive(Copy, Clone)]
+struct ParsedHidReportProfile {
+    kind: HidDeviceKind,
+    has_wheel: bool,
+    report_id_prefix: bool,
+    abs_min_x: i32,
+    abs_max_x: i32,
+    abs_min_y: i32,
+    abs_max_y: i32,
+}
+
+fn hid_item_u32(data: &[u8]) -> u32 {
+    let mut v = 0u32;
+    for (idx, &b) in data.iter().enumerate() {
+        v |= (b as u32) << (idx * 8);
+    }
+    v
+}
+
+fn hid_item_i32(data: &[u8]) -> i32 {
+    match data.len() {
+        0 => 0,
+        1 => (data[0] as i8) as i32,
+        2 => i16::from_le_bytes([data[0], data[1]]) as i32,
+        4 => i32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+        _ => hid_item_u32(data) as i32,
+    }
+}
+
+fn parse_hid_report_descriptor(desc: &[u8]) -> Option<ParsedHidReportProfile> {
+    let mut i = 0usize;
+    let mut usage_page = 0u32;
+    let mut logical_min = 0i32;
+    let mut logical_max = 0i32;
+    let mut saw_x = false;
+    let mut saw_y = false;
+    let mut saw_wheel = false;
+    let mut saw_report_id = false;
+    let mut saw_abs_xy = false;
+    let mut saw_rel_xy = false;
+    let mut saw_kbd = false;
+    let mut abs_min_x = 0i32;
+    let mut abs_max_x = 32767i32;
+    let mut abs_min_y = 0i32;
+    let mut abs_max_y = 32767i32;
+    let mut pending_x = false;
+    let mut pending_y = false;
+
+    while i < desc.len() {
+        let prefix = desc[i];
+        i += 1;
+        if prefix == 0xFE {
+            if i + 2 > desc.len() {
+                break;
+            }
+            let dlen = desc[i] as usize;
+            i += 2 + dlen;
+            continue;
+        }
+        let sc = prefix & 0x03;
+        let dlen = if sc == 3 { 4 } else { sc as usize };
+        if i + dlen > desc.len() {
+            break;
+        }
+        let data = &desc[i..i + dlen];
+        i += dlen;
+        match prefix & 0xFC {
+            0x04 => {
+                usage_page = hid_item_u32(data);
+                if usage_page == 0x07 {
+                    saw_kbd = true;
+                }
+            }
+            0x14 => logical_min = hid_item_i32(data),
+            0x24 => logical_max = hid_item_i32(data),
+            0x84 => saw_report_id = true,
+            0x08 => {
+                let u = hid_item_u32(data);
+                if usage_page == 0x01 {
+                    match u {
+                        0x30 => {
+                            saw_x = true;
+                            pending_x = true;
+                        }
+                        0x31 => {
+                            saw_y = true;
+                            pending_y = true;
+                        }
+                        0x38 => saw_wheel = true,
+                        _ => {}
+                    }
+                }
+            }
+            0x80 => {
+                let flags = hid_item_u32(data);
+                let is_const = (flags & 0x01) != 0;
+                let is_rel = (flags & 0x04) != 0;
+                if !is_const && (pending_x || pending_y) {
+                    if is_rel {
+                        saw_rel_xy = true;
+                    } else if logical_max >= 256 {
+                        saw_abs_xy = true;
+                        if pending_x {
+                            abs_min_x = logical_min;
+                            abs_max_x = logical_max;
+                        }
+                        if pending_y {
+                            abs_min_y = logical_min;
+                            abs_max_y = logical_max;
+                        }
+                    }
+                }
+                pending_x = false;
+                pending_y = false;
+            }
+            _ => {}
+        }
+    }
+
+    if saw_abs_xy && saw_x && saw_y {
+        Some(ParsedHidReportProfile {
+            kind: HidDeviceKind::Tablet,
+            has_wheel: saw_wheel,
+            report_id_prefix: saw_report_id,
+            abs_min_x,
+            abs_max_x: abs_max_x.max(abs_min_x + 1),
+            abs_min_y,
+            abs_max_y: abs_max_y.max(abs_min_y + 1),
+        })
+    } else if saw_rel_xy && saw_x && saw_y {
+        Some(ParsedHidReportProfile {
+            kind: HidDeviceKind::Mouse,
+            has_wheel: saw_wheel,
+            report_id_prefix: saw_report_id,
+            abs_min_x: 0,
+            abs_max_x: 32767,
+            abs_min_y: 0,
+            abs_max_y: 32767,
+        })
+    } else if saw_kbd {
+        Some(ParsedHidReportProfile {
+            kind: HidDeviceKind::Keyboard,
+            has_wheel: false,
+            report_id_prefix: saw_report_id,
+            abs_min_x: 0,
+            abs_max_x: 0,
+            abs_min_y: 0,
+            abs_max_y: 0,
+        })
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn scale_abs_coord(raw: u16, min_v: i32, max_v: i32, screen_dim: u32) -> i16 {
+    let span = (max_v - min_v).max(1) as u64;
+    let clamped = (raw as i32).clamp(min_v, max_v) - min_v;
+    let target_max = screen_dim.saturating_sub(1) as u64;
+    ((clamped as u64) * target_max / span).min(i16::MAX as u64) as i16
 }
 
 fn decode_hid_report(dev: &mut HidEndpointBinding, hhdm: u64) {
@@ -794,13 +1171,24 @@ fn decode_hid_report(dev: &mut HidEndpointBinding, hhdm: u64) {
         return;
     }
     let ring = unsafe { &*((hhdm + ring_phys) as *const AsutraInputRing) };
-    let rpt = unsafe { core::slice::from_raw_parts((hhdm + dev.report_buf_phys) as *const u8, 8) };
+    let rpt_len = (dev.mps as usize).clamp(8, 64);
+    let rpt_raw = unsafe { core::slice::from_raw_parts((hhdm + dev.report_buf_phys) as *const u8, rpt_len) };
+    let rpt = if dev.report_id_prefix && rpt_raw.len() > 1 {
+        &rpt_raw[1..]
+    } else {
+        rpt_raw
+    };
+    if rpt.len() < 3 {
+        return;
+    }
 
     match dev.kind {
         HidDeviceKind::Keyboard => {
+            if rpt.len() < 8 {
+                return;
+            }
             let mods = rpt[0];
             let shift = (mods & 0x22) != 0;
-            // Detect newly pressed keys in rpt[2..8]
             for &usage in &rpt[2..8] {
                 if usage != 0 && !dev.prev_keys.contains(&usage) {
                     let mut ev = AsutraInputEvent::EMPTY;
@@ -811,7 +1199,6 @@ fn decode_hid_report(dev: &mut HidEndpointBinding, hhdm: u64) {
                     let _ = ring.push_event(ev);
                 }
             }
-            // Detect released keys
             for &old in &dev.prev_keys {
                 if old != 0 && !rpt[2..8].contains(&old) {
                     let mut ev = AsutraInputEvent::EMPTY;
@@ -828,7 +1215,7 @@ fn decode_hid_report(dev: &mut HidEndpointBinding, hhdm: u64) {
             let buttons = rpt[0] & 0x07;
             let dx = rpt[1] as i8;
             let dy = rpt[2] as i8;
-            let wheel = rpt[3] as i8;
+            let wheel = if rpt.len() >= 4 { rpt[3] as i8 } else { 0 };
 
             if dx != 0 || dy != 0 {
                 let mut ev = AsutraInputEvent::EMPTY;
@@ -853,36 +1240,45 @@ fn decode_hid_report(dev: &mut HidEndpointBinding, hhdm: u64) {
             }
         }
         HidDeviceKind::Tablet => {
+            if rpt.len() < 5 {
+                return;
+            }
             let buttons = rpt[0] & 0x07;
             let raw_x = u16::from_le_bytes([rpt[1], rpt[2]]);
             let raw_y = u16::from_le_bytes([rpt[3], rpt[4]]);
-            let max_x = (ring.screen_width as i32).saturating_sub(1).max(1) as u32;
-            let max_y = (ring.screen_height as i32).saturating_sub(1).max(1) as u32;
-            let sx = ((raw_x as u32 * max_x) / 32767) as i16;
-            let sy = ((raw_y as u32 * max_y) / 32767) as i16;
+            let sx = scale_abs_coord(raw_x, dev.abs_min_x, dev.abs_max_x, ring.screen_width.max(1));
+            let sy = scale_abs_coord(raw_y, dev.abs_min_y, dev.abs_max_y, ring.screen_height.max(1));
+            let wheel = if dev.has_wheel && rpt.len() >= 6 {
+                rpt[5] as i8
+            } else {
+                0
+            };
 
-            let mut ev = AsutraInputEvent::EMPTY;
-            ev.kind = InputEventKind::MouseMove as u16;
-            ev.buttons = buttons;
-            ev.dx = sx;
-            ev.dy = sy;
-            ev._pad = abanto_abi::input_ring::INPUT_FLAG_ABSOLUTE;
-            let _ = ring.push_event(ev);
-
-            if buttons != dev.prev_buttons {
+            if sx != dev.last_abs_x || sy != dev.last_abs_y {
                 let mut ev = AsutraInputEvent::EMPTY;
-                ev.kind = InputEventKind::MouseButton as u16;
+                ev.kind = InputEventKind::MouseMove as u16;
                 ev.buttons = buttons;
                 ev.dx = sx;
                 ev.dy = sy;
                 ev._pad = abanto_abi::input_ring::INPUT_FLAG_ABSOLUTE;
                 let _ = ring.push_event(ev);
+                dev.last_abs_x = sx;
+                dev.last_abs_y = sy;
+            }
+            if buttons != dev.prev_buttons {
+                let mut ev = AsutraInputEvent::EMPTY;
+                ev.kind = InputEventKind::MouseButton as u16;
+                ev.buttons = buttons;
+                ev.dx = dev.last_abs_x.max(0);
+                ev.dy = dev.last_abs_y.max(0);
+                ev._pad = abanto_abi::input_ring::INPUT_FLAG_ABSOLUTE;
+                let _ = ring.push_event(ev);
                 dev.prev_buttons = buttons;
             }
-            if rpt.len() >= 6 && rpt[5] != 0 {
+            if wheel != 0 {
                 let mut ev = AsutraInputEvent::EMPTY;
                 ev.kind = InputEventKind::MouseScroll as u16;
-                ev.wheel = rpt[5] as i8;
+                ev.wheel = wheel;
                 let _ = ring.push_event(ev);
             }
         }

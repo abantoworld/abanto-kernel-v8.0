@@ -107,12 +107,26 @@ impl AsutraGpuCommand {
 
     #[inline]
     pub const fn draw_cursor(x: i32, y: i32, fill_color: u32, border_color: u32) -> Self {
+        Self::draw_cursor_shaped(x, y, fill_color, border_color, 0)
+    }
+
+    /// Cursor shape encoded in `flags`:
+    /// 0=Arrow, 1=Hand, 2=IBeam, 3=ResizeDiag, 4=ResizeEW, 5=ResizeNS.
+    #[inline]
+    pub const fn draw_cursor_shaped(
+        x: i32,
+        y: i32,
+        fill_color: u32,
+        border_color: u32,
+        shape: u32,
+    ) -> Self {
         let mut cmd = Self::ZERO;
         cmd.opcode = AsutraOpcode::DrawCursor as u32;
         cmd.x = x;
         cmd.y = y;
         cmd.primary_color = fill_color;
         cmd.secondary_color = border_color;
+        cmd.flags = shape;
         cmd
     }
 

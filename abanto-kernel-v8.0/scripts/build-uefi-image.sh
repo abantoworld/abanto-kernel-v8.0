@@ -217,6 +217,21 @@ build_ata_ahci_adm() {
         pack-adm "${ROOT_DIR}/target/${TARGET}/release/driver-ata-ahci" "${ESP_DIR}/samples/ata_ahci.adm" 210 0x8086 0x7010
 }
 
+build_asutra_gpu_adm() {
+    log "Building driver-asutra-gpu -> asutra_gpu.adm [ADM8, id=217]..."
+    local flags="[\"-C\", \"link-arg=-T${ROOT_DIR}/crates/driver-asutra-gpu/driver-adm.ld\", \"-C\", \"relocation-model=static\", \"-C\", \"code-model=small\"]"
+    cargo build \
+        --manifest-path "${ROOT_DIR}/Cargo.toml" \
+        -p driver-asutra-gpu \
+        --target "${TARGET}" \
+        --release \
+        -Z build-std=core,compiler_builtins \
+        -Z build-std-features=compiler-builtins-mem \
+        --config "target.${TARGET}.rustflags=${flags}"
+    cargo run --manifest-path "${ROOT_DIR}/xtask/Cargo.toml" -- \
+        pack-adm "${ROOT_DIR}/target/${TARGET}/release/driver-asutra-gpu" "${ESP_DIR}/samples/asutra_gpu.adm" 217 0x1AF4 0x1050
+}
+
 [ "$BUILD_OS" -eq 1 ] && build_os
 [ "$BUILD_GUI" -eq 1 ] && build_gui
 [ "$BUILD_KERNEL" -eq 1 ] && build_kernel
@@ -233,6 +248,7 @@ build_ata_ahci_adm() {
 [ -f "${ESP_DIR}/samples/abantofs.adm" ] || build_abantofs_adm
 [ -f "${ESP_DIR}/updates/abantofs_v25.adm" ] || build_abantofs_adm
 [ -f "${ESP_DIR}/samples/ata_ahci.adm" ] || build_ata_ahci_adm
+[ -f "${ESP_DIR}/samples/asutra_gpu.adm" ] || build_asutra_gpu_adm
 
 cp "${ROOT_DIR}/limine.conf" "${ESP_DIR}/boot/limine.conf"
 cp "${ROOT_DIR}/limine.conf" "${ESP_DIR}/limine.conf"
@@ -274,6 +290,8 @@ else
     mcopy -i "${PART_IMG}" "${ESP_DIR}/samples/abantofs.adm" ::/samples/abantofs.adm
     mcopy -i "${PART_IMG}" "${ESP_DIR}/samples/ata_ahci.adm" ::/samples/ata_ahci.adm
     mcopy -i "${PART_IMG}" "${ESP_DIR}/samples/ata_ahci.adm" ::/system/drivers/ata_ahci.adm
+    mcopy -i "${PART_IMG}" "${ESP_DIR}/samples/asutra_gpu.adm" ::/samples/asutra_gpu.adm
+    mcopy -i "${PART_IMG}" "${ESP_DIR}/samples/asutra_gpu.adm" ::/system/drivers/asutra_gpu.adm
     mcopy -i "${PART_IMG}" "${ESP_DIR}/updates/abantofs_v25.adm" ::/updates/abantofs_v25.adm
 
     dd if="${PART_IMG}" of="${IMG_PATH}" bs=512 seek=2048 conv=notrunc status=none
@@ -288,12 +306,14 @@ else
         "/samples/firefox.aep=${ESP_DIR}/samples/firefox.aep" \
         "/samples/abantofs.adm=${ESP_DIR}/samples/abantofs.adm" \
         "/samples/ata_ahci.adm=${ESP_DIR}/samples/ata_ahci.adm" \
+        "/samples/asutra_gpu.adm=${ESP_DIR}/samples/asutra_gpu.adm" \
         "/system/drivers/abantofs.adm=${ESP_DIR}/samples/abantofs.adm" \
         "/system/drivers/ata_ahci.adm=${ESP_DIR}/samples/ata_ahci.adm" \
+        "/system/drivers/asutra_gpu.adm=${ESP_DIR}/samples/asutra_gpu.adm" \
         "/updates/abantofs_v25.adm=${ESP_DIR}/updates/abantofs_v25.adm"
 fi
 
-log "Build complete: abanto-kernel.akb (AKB8) | abanto-os.aos (AOS8) | asutra-gui.aui (AUI8) | abantofs.adm (ADM8) | ata_ahci.adm (ADM8)"
+log "Build complete: abanto-kernel.akb (AKB8) | abanto-os.aos (AOS8) | asutra-gui.aui (AUI8) | abantofs.adm (ADM8) | ata_ahci.adm (ADM8) | asutra_gpu.adm (ADM8)"
 log "USB Image : ${IMG_PATH}"
 printf '\nFlash onto real USB pendrive (VERIFY /dev/sdX FIRST!):\n'
 printf '  sudo dd if=%s of=/dev/sdX bs=4M status=progress oflag=sync\n' "${IMG_PATH}"

@@ -20,12 +20,16 @@ pub struct PciDeviceInfo {
     pub class_code: u8,
     pub subclass: u8,
     pub prog_if: u8,
+    pub revision_id: u8,
     pub header_type: u8,
     pub bar0: u64,
     pub bar0_is_io: bool,
     pub bar0_is_64bit: bool,
     pub bar2: u64,
     pub bar2_is_io: bool,
+    pub bar4: u64,
+    pub bar4_is_io: bool,
+    pub bar4_is_64bit: bool,
     pub ecam_base_phys: u64,
 }
 
@@ -40,12 +44,16 @@ impl PciDeviceInfo {
         class_code: 0,
         subclass: 0,
         prog_if: 0,
+        revision_id: 0,
         header_type: 0,
         bar0: 0,
         bar0_is_io: false,
         bar0_is_64bit: false,
         bar2: 0,
         bar2_is_io: false,
+        bar4: 0,
+        bar4_is_io: false,
+        bar4_is_64bit: false,
         ecam_base_phys: 0,
     };
 
@@ -201,6 +209,7 @@ fn scan_bus(ecam_base: Option<u64>, segment: u16, bus: u8, inv: &mut PciInventor
             let class_code = ((class_reg >> 24) & 0xFF) as u8;
             let subclass = ((class_reg >> 16) & 0xFF) as u8;
             let prog_if = ((class_reg >> 8) & 0xFF) as u8;
+            let revision_id = (class_reg & 0xFF) as u8;
             let fn_hdr = ((config_read32(ecam_base, bus, dev, func, 0x0C) >> 16) & 0xFF) as u8;
 
             let (bar0, bar0_is_io, bar0_is_64) = if (fn_hdr & 0x7F) == 0 {
@@ -210,6 +219,11 @@ fn scan_bus(ecam_base: Option<u64>, segment: u16, bus: u8, inv: &mut PciInventor
             };
             let (bar2, bar2_is_io, _) = if (fn_hdr & 0x7F) == 0 {
                 decode_bar(ecam_base, bus, dev, func, 0x18)
+            } else {
+                (0, false, false)
+            };
+            let (bar4, bar4_is_io, bar4_is_64) = if (fn_hdr & 0x7F) == 0 {
+                decode_bar(ecam_base, bus, dev, func, 0x20)
             } else {
                 (0, false, false)
             };
@@ -224,12 +238,16 @@ fn scan_bus(ecam_base: Option<u64>, segment: u16, bus: u8, inv: &mut PciInventor
                 class_code,
                 subclass,
                 prog_if,
+                revision_id,
                 header_type: fn_hdr,
                 bar0,
                 bar0_is_io,
                 bar0_is_64bit: bar0_is_64,
                 bar2,
                 bar2_is_io,
+                bar4,
+                bar4_is_io,
+                bar4_is_64bit: bar4_is_64,
                 ecam_base_phys: ecam_base.unwrap_or(0),
             };
 

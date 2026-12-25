@@ -12,3 +12,4 @@ bench = false
 
 [dependencies]
 abanto-abi = { path = "../abanto-abi" }
+abanto-sdk = { path = "../abanto-sdk" }

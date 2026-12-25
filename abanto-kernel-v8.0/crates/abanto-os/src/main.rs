@@ -12,6 +12,7 @@
 mod afs_v30;
 mod cli;
 mod mesh;
+mod services;
 
 use abanto_abi::capability::{CapabilityKind, CapabilityToken};
 use abanto_abi::handoff::{BootHandoffBlock, ProcessRole};
@@ -64,6 +65,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         .map(|c| c.handle)
         .unwrap_or(0);
 
+    services::init_registry();
     cli::write_str(console_cap, "[ABANTO-OS] abanto-os.aos online (ABI v8.2).\n");
     cli::write_str(console_cap, "[ABANTO-OS] SMP_cores=");
     cli::write_u64_dec(console_cap, handoff.hardware.online_cpu_count as u64);
@@ -75,24 +77,50 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
 
     // Hot-load storage driver (ata_ahci.adm) then AbantoFS v24 (abantofs.adm) as independent `.adm` modules.
     if let Some(mc) = mod_cap {
-        let ata_req = AdmLifecycleRequest::from_path(b"ata_ahci", b"abanto://samples/ata_ahci.adm", None);
-        let rc_ata = sys_module_install(mc, &ata_req);
-        if rc_ata >= 0 {
-            cli::write_str(console_cap, "[APM-BOOT] Hot-loaded abanto://samples/ata_ahci.adm into slot #");
-            cli::write_u64_dec(console_cap, rc_ata as u64);
-            cli::write_str(console_cap, "\n");
+        let ata_path = b"abanto://samples/ata_ahci.adm";
+        if cli::is_pkg_in_catalog(mc, ata_path) {
+            let ata_req = AdmLifecycleRequest::from_path(b"ata_ahci", ata_path, None);
+            let rc_ata = sys_module_install(mc, &ata_req);
+            if rc_ata >= 0 {
+                let _ = services::register_service(
+                    abanto_sdk::SVC_BLOCK_ATA_AHCI,
+                    abanto_abi::module_lifecycle::ADM_ID_ATA_AHCI,
+                    abanto_abi::module_lifecycle::PKG_KIND_ADM,
+                    abanto_abi::module_lifecycle::ADM_VERSION,
+                    nvme_cap.unwrap_or(0),
+                    0,
+                );
+                cli::write_str(console_cap, "[APM-BOOT] Hot-loaded abanto://samples/ata_ahci.adm into slot #");
+                cli::write_u64_dec(console_cap, rc_ata as u64);
+                cli::write_str(console_cap, " (svc=block.ata_ahci)\n");
+            } else {
+                cli::write_str(console_cap, "[APM-BOOT] ata_ahci.adm not auto-loaded (install via `apm install abanto://samples/ata_ahci.adm`)\n");
+            }
         } else {
-            cli::write_str(console_cap, "[APM-BOOT] ata_ahci.adm not auto-loaded (install via `apm install abanto://samples/ata_ahci.adm`)\n");
+            cli::write_str(console_cap, "[APM-BOOT] ata_ahci.adm not staged in catalog; skipping auto-load.\n");
         }
 
-        let req = AdmLifecycleRequest::from_path(b"abantofs", b"abanto://samples/abantofs.adm", None);
-        let rc = sys_module_install(mc, &req);
-        if rc >= 0 {
-            cli::write_str(console_cap, "[APM-BOOT] Hot-loaded abanto://samples/abantofs.adm into slot #");
-            cli::write_u64_dec(console_cap, rc as u64);
-            cli::write_str(console_cap, "\n");
+        let afs_path = b"abanto://samples/abantofs.adm";
+        if cli::is_pkg_in_catalog(mc, afs_path) {
+            let req = AdmLifecycleRequest::from_path(b"abantofs", afs_path, None);
+            let rc = sys_module_install(mc, &req);
+            if rc >= 0 {
+                let _ = services::register_service(
+                    abanto_sdk::SVC_FS_ABANTOFS,
+                    abanto_abi::module_lifecycle::ADM_ID_ABANTOFS,
+                    abanto_abi::module_lifecycle::PKG_KIND_ADM,
+                    abanto_abi::module_lifecycle::ADM_VERSION,
+                    fs_cap,
+                    0,
+                );
+                cli::write_str(console_cap, "[APM-BOOT] Hot-loaded abanto://samples/abantofs.adm into slot #");
+                cli::write_u64_dec(console_cap, rc as u64);
+                cli::write_str(console_cap, " (svc=fs.abantofs)\n");
+            } else {
+                cli::write_str(console_cap, "[APM-BOOT] abantofs.adm not auto-loaded (install via `apm install abanto://samples/abantofs.adm`)\n");
+            }
         } else {
-            cli::write_str(console_cap, "[APM-BOOT] abantofs.adm not auto-loaded (install via `apm install abanto://samples/abantofs.adm`)\n");
+            cli::write_str(console_cap, "[APM-BOOT] abantofs.adm not staged in catalog; skipping auto-load.\n");
         }
     }
 
@@ -119,6 +147,10 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         cli::boot_autoload_netstack_driver(console_cap, mc, &mut volume);
         // Exclusive unified input driver (hybrid_input.adm) prevents port-stealing conflict on 0x60/0x64.
         cli::boot_autoload_hybrid_input_driver(console_cap, mc, &mut volume);
+        // Standalone hardware GPU / GDI v1.0 driver (asutra_gpu.adm)
+        cli::boot_autoload_gpu_driver(console_cap, mc, &mut volume);
+        // Dynamic Auto-ID Disk Setup & OS Deployment driver (disk_setup.adm, id=0 -> >=1000)
+        cli::boot_autoload_disk_setup_driver(console_cap, mc, &mut volume);
     }
 
     let input_ring = input_cap

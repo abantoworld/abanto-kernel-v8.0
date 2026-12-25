@@ -38,6 +38,8 @@ pub enum SyscallNumber {
     NetClose = 24,
     /// Injects a virtual keyboard event (`KeyPress`/`KeyRelease`) into `AsutraInputRing` (`input_cap`).
     InjectKeyEvent = 25,
+    /// Dispatches a versioned GDI v1.0 graphics request (`GdiRequest`) to `asutra_gpu.adm` or GOP fallback.
+    GdiDispatch = 26,
     ExitDomain = 60,
 }
 
@@ -86,6 +88,7 @@ impl SyscallNumber {
             23 => Some(Self::NetPoll),
             24 => Some(Self::NetClose),
             25 => Some(Self::InjectKeyEvent),
+            26 => Some(Self::GdiDispatch),
             60 => Some(Self::ExitDomain),
             _ => None,
         }
@@ -515,6 +518,32 @@ pub fn sys_inject_key_event(
     #[cfg(not(all(target_arch = "x86_64", not(kani))))]
     {
         let _ = (input_cap, hid_usage, ascii, modifiers, pressed);
+        0
+    }
+}
+
+/// Dispatches a versioned GDI v1.0 request (`GdiRequest`) + sideband slice into the
+/// kernel-validated GDI endpoint (`asutra_gpu.adm` or GOP fallback).
+#[inline(always)]
+pub fn sys_gdi_dispatch(
+    gdi_cap: u64,
+    req: &mut crate::gdi::GdiRequest,
+    data: &mut [u8],
+) -> i64 {
+    req.data_cap = data.len() as u32;
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        syscall4(
+            SyscallNumber::GdiDispatch,
+            gdi_cap,
+            req as *mut _ as u64,
+            data.as_mut_ptr() as u64,
+            data.len() as u64,
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (gdi_cap, req, data);
         0
     }
 }

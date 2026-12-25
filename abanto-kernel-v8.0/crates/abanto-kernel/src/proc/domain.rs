@@ -1,6 +1,9 @@
 //! Ring-3 Domain Isolation, Capability Table, Zero-Copy IPC & Syscall Dispatcher
 
-use crate::arch::cpu::{enter_ring3, halt_forever, SyscallFrame};
+use crate::arch::cpu::{
+    enter_ring3, halt_forever, halt_until_irq, irq_pending_mask, take_irq_pending, timer_irq_ticks,
+    SyscallFrame, IRQ_BIT_INPUT, IRQ_BIT_TIMER,
+};
 use crate::arch::serial::write_bytes;
 use crate::arch::smp;
 use crate::hw::{gpu, nic, nvme, xhci};
@@ -9,6 +12,7 @@ use crate::mm::frame::hhdm_offset as _hhdm;
 use crate::mm::paging::{AddressSpace, FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE};
 use crate::proc::adm_mgr;
 use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
+use abanto_abi::gdi::{GdiOp, GdiRequest, ADM_GDI_DATA_MAX, ADM_GDI_DATA_VA, ADM_GDI_REQ_VA};
 use abanto_abi::handoff::{BootHandoffBlock, HardwareInventoryHeader, ProcessRole, MAX_HANDOFF_CAPS};
 use abanto_abi::module_lifecycle::{
     AbantoUri, AdmCatalogResponse, AdmLifecycleRequest, AdmModuleListResponse, VfsOpKind,
@@ -31,6 +35,7 @@ const IPC_MSG_MAX: usize = 256;
 pub enum DomainState {
     Empty,
     Runnable,
+    WaitingInput,
     Exited,
     Quarantined,
 }
@@ -158,6 +163,16 @@ enum AdmExecPhase {
         data_user_va: u64,
         data_cap: u32,
     },
+    RunningGdiDispatch {
+        caller_idx: usize,
+        slot_idx: usize,
+        op_raw: u32,
+        slot_hint: usize,
+        has_slot_hint: bool,
+        req_user_va: u64,
+        data_user_va: u64,
+        data_cap: u32,
+    },
 }
 
 static mut DOMAINS: [DomainControlBlock; MAX_DOMAINS] = [const { DomainControlBlock::EMPTY }; MAX_DOMAINS];
@@ -170,6 +185,7 @@ static mut SYSCALL_LIST_SCRATCH: AdmModuleListResponse = AdmModuleListResponse::
 static mut SYSCALL_CAT_SCRATCH: AdmCatalogResponse = AdmCatalogResponse::EMPTY;
 static mut SYSCALL_VFS_DATA_SCRATCH: [u8; ADM_VFS_DATA_MAX] = [0u8; ADM_VFS_DATA_MAX];
 static mut SYSCALL_NET_DATA_SCRATCH: [u8; ADM_NET_DATA_MAX] = [0u8; ADM_NET_DATA_MAX];
+static mut SYSCALL_GDI_DATA_SCRATCH: [u8; ADM_GDI_DATA_MAX] = [0u8; ADM_GDI_DATA_MAX];
 static NEXT_CAP_HANDLE: AtomicU64 = AtomicU64::new(100);
 static KERNEL_TICKS: AtomicU64 = AtomicU64::new(1);
 
@@ -340,6 +356,29 @@ pub fn register_domain(
                     base_vaddr: ring_vaddr,
                     byte_len: (ring_pages * PAGE_SIZE_4K) as u64,
                     kernel_seal: crate::proc::pqc_seal::pqc_mint_capability_seal(domain_id, gpu_handle, CapabilityKind::GpuCommandRing, gpu_rights),
+                };
+                cap_count += 1;
+            }
+            if cap_count < MAX_HANDOFF_CAPS {
+                let gdi_handle = NEXT_CAP_HANDLE.fetch_add(1, Ordering::Relaxed);
+                let gdi_rights = CapabilityRights(
+                    CapabilityRights::READ.0
+                        | CapabilityRights::WRITE.0
+                        | CapabilityRights::GDI_DISPATCH.0,
+                );
+                caps[cap_count] = CapabilityToken {
+                    handle: gdi_handle,
+                    kind: CapabilityKind::GdiDevice,
+                    _pad: 0,
+                    rights: gdi_rights,
+                    base_vaddr: 0,
+                    byte_len: 0,
+                    kernel_seal: crate::proc::pqc_seal::pqc_mint_capability_seal(
+                        domain_id,
+                        gdi_handle,
+                        CapabilityKind::GdiDevice,
+                        gdi_rights,
+                    ),
                 };
                 cap_count += 1;
             }
@@ -576,7 +615,15 @@ fn write_user_bytes(dom: &DomainControlBlock, user_vaddr: u64, src: &[u8]) -> Re
 #[no_mangle]
 pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
     KERNEL_TICKS.fetch_add(1, Ordering::Relaxed);
-    let polled_inputs = xhci::poll_all_input_sources();
+    let polled_inputs = if take_irq_pending(IRQ_BIT_INPUT) {
+        let count = xhci::poll_all_input_sources();
+        if count > 0 {
+            unsafe { wake_waiting_domains() };
+        }
+        count
+    } else {
+        0
+    };
 
     let num = frame.rax;
     let arg0 = frame.rdi;
@@ -672,7 +719,11 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     frame.rax = e as i64 as u64;
                     return 0;
                 }
-                frame.rax = xhci::poll_all_input_sources() as u64;
+                let count = xhci::poll_all_input_sources();
+                if count > 0 {
+                    wake_waiting_domains();
+                }
+                frame.rax = count as u64;
                 0
             }
             SyscallNumber::InjectKeyEvent => {
@@ -730,6 +781,7 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                 match read_user_slice(dom, arg1, len, &mut kbuf) {
                     Ok(slice) => {
                         if (*core::ptr::addr_of_mut!(IPC_MAILBOX)).push(slice).is_ok() {
+                            wake_waiting_domains();
                             frame.rax = slice.len() as u64;
                         } else {
                             crate::proc::shield_record_ring_drop(dom.id);
@@ -1257,14 +1309,117 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                     }
                 }
             }
+            SyscallNumber::GdiDispatch => {
+                if cur_idx == ADM_SANDBOX_SENTINEL {
+                    frame.rax = SyscallError::PermissionDenied as i64 as u64;
+                    return 0;
+                }
+                if let Err(e) = validate_cap(
+                    dom,
+                    arg0,
+                    CapabilityKind::GdiDevice,
+                    CapabilityRights(
+                        CapabilityRights::READ.0
+                            | CapabilityRights::WRITE.0
+                            | CapabilityRights::GDI_DISPATCH.0,
+                    ),
+                ) {
+                    frame.rax = e as i64 as u64;
+                    return 0;
+                }
+                let mut req_buf = [0u8; size_of::<GdiRequest>()];
+                if let Err(e) = read_user_slice(dom, arg1, req_buf.len(), &mut req_buf) {
+                    frame.rax = e as i64 as u64;
+                    return 0;
+                }
+                let mut req = core::ptr::read_unaligned(req_buf.as_ptr() as *const GdiRequest);
+                let data_user_va = arg2;
+                let data_cap = (arg3 as usize).min(ADM_GDI_DATA_MAX) as u32;
+                let in_len = if data_user_va != 0 && req.data_len > 0 {
+                    (req.data_len as usize).min(data_cap as usize).min(ADM_GDI_DATA_MAX)
+                } else {
+                    0
+                };
+                let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_GDI_DATA_SCRATCH);
+                if in_len > 0 {
+                    if let Err(e) = read_user_slice(dom, data_user_va, in_len, &mut scratch[..in_len]) {
+                        frame.rax = e as i64 as u64;
+                        return 0;
+                    }
+                }
+                match crate::proc::gdi_mgr::pre_prepare_request(dom.id, &mut req, &scratch[..in_len]) {
+                    Ok((op, slot_hint)) => {
+                        if adm_mgr::has_active_gdi_driver() {
+                            match adm_mgr::prepare_gdi_dispatch(op, slot_hint, &req, &scratch[..in_len]) {
+                                Ok(sb) => {
+                                    DOMAINS[cur_idx].frame = *frame;
+                                    setup_adm_sandbox_dcb(&sb);
+                                    ADM_EXEC_DCB.frame.rsi = ADM_GDI_REQ_VA;
+                                    ADM_EXEC_DCB.frame.rdx = ADM_GDI_DATA_VA;
+                                    ADM_EXEC_PHASE = AdmExecPhase::RunningGdiDispatch {
+                                        caller_idx: cur_idx,
+                                        slot_idx: sb.slot_idx,
+                                        op_raw: op as u32,
+                                        slot_hint: slot_hint.unwrap_or(0),
+                                        has_slot_hint: slot_hint.is_some(),
+                                        req_user_va: arg1,
+                                        data_user_va,
+                                        data_cap,
+                                    };
+                                    ACTIVE_DOMAIN_IDX = ADM_SANDBOX_SENTINEL;
+                                    *frame = ADM_EXEC_DCB.frame;
+                                    return sb.space.pml4_phys;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        let work_len = (data_cap as usize).max(in_len).min(ADM_GDI_DATA_MAX);
+                        let ret = crate::proc::gdi_mgr::dispatch_gdi_fallback(
+                            op,
+                            slot_hint,
+                            &mut req,
+                            &mut scratch[..work_len],
+                        );
+                        let out_len = (req.bytes_transferred as usize).min(data_cap as usize).min(ADM_GDI_DATA_MAX);
+                        if out_len > 0 && data_user_va != 0 {
+                            let _ = write_user_bytes(dom, data_user_va, &scratch[..out_len]);
+                        }
+                        let raw_req = core::slice::from_raw_parts(
+                            &req as *const GdiRequest as *const u8,
+                            size_of::<GdiRequest>(),
+                        );
+                        let _ = write_user_bytes(dom, arg1, raw_req);
+                        frame.rax = ret as u64;
+                        0
+                    }
+                    Err(status) => {
+                        req.status = status as i32;
+                        let raw_req = core::slice::from_raw_parts(
+                            &req as *const GdiRequest as *const u8,
+                            size_of::<GdiRequest>(),
+                        );
+                        let _ = write_user_bytes(dom, arg1, raw_req);
+                        frame.rax = (status as i32) as i64 as u64;
+                        0
+                    }
+                }
+            }
             SyscallNumber::QueryClock => {
-                frame.rax = KERNEL_TICKS.load(Ordering::Relaxed);
+                frame.rax = KERNEL_TICKS.load(Ordering::Relaxed).wrapping_add(timer_irq_ticks());
                 0
             }
             SyscallNumber::Yield => {
                 if cur_idx == ADM_SANDBOX_SENTINEL {
                     frame.rax = polled_inputs as u64;
                     return 0;
+                }
+                let mailbox_empty = (*core::ptr::addr_of!(IPC_MAILBOX)).count == 0;
+                if matches!(dom.role, ProcessRole::AsutraGui)
+                    && polled_inputs == 0
+                    && mailbox_empty
+                    && (irq_pending_mask() & (IRQ_BIT_INPUT | IRQ_BIT_TIMER)) == 0
+                {
+                    dom.state = DomainState::WaitingInput;
                 }
                 frame.rax = 0;
                 switch_to_next_domain(frame, false)
@@ -1488,11 +1643,73 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut SyscallFrame, exit_code: i64) -> u
                 *frame = DOMAINS[caller_idx].frame;
                 DOMAINS[caller_idx].space.pml4_phys
             }
+            AdmExecPhase::RunningGdiDispatch {
+                caller_idx,
+                slot_idx,
+                op_raw,
+                slot_hint,
+                has_slot_hint,
+                req_user_va,
+                data_user_va,
+                data_cap,
+            } => {
+                let mut out_req = GdiRequest::EMPTY;
+                let scratch = &mut *core::ptr::addr_of_mut!(SYSCALL_GDI_DATA_SCRATCH);
+                let out_limit = (data_cap as usize).min(ADM_GDI_DATA_MAX);
+                let ret_val = match adm_mgr::finish_gdi_dispatch(
+                    slot_idx,
+                    &mut out_req,
+                    &mut scratch[..out_limit],
+                ) {
+                    Ok(_) => {
+                        if let Some(op) = GdiOp::from_u32(op_raw) {
+                            let hint = if has_slot_hint { Some(slot_hint) } else { None };
+                            crate::proc::gdi_mgr::post_commit_driver_result(
+                                op,
+                                hint,
+                                &mut out_req,
+                                &mut scratch[..out_limit],
+                                exit_code >= 0,
+                            );
+                        }
+                        let avail = (out_req.bytes_transferred as usize)
+                            .min(out_limit)
+                            .min(ADM_GDI_DATA_MAX);
+                        out_req.bytes_transferred = avail as u32;
+                        out_req.data_cap = data_cap;
+                        let caller = &DOMAINS[caller_idx];
+                        if avail > 0 && data_user_va != 0 {
+                            let _ = write_user_bytes(caller, data_user_va, &scratch[..avail]);
+                        }
+                        let raw_req = core::slice::from_raw_parts(
+                            &out_req as *const GdiRequest as *const u8,
+                            size_of::<GdiRequest>(),
+                        );
+                        let _ = write_user_bytes(caller, req_user_va, raw_req);
+                        exit_code as u64
+                    }
+                    Err(_) => SyscallError::HardwareFault as i64 as u64,
+                };
+                ACTIVE_DOMAIN_IDX = caller_idx;
+                DOMAINS[caller_idx].frame.rax = ret_val;
+                *frame = DOMAINS[caller_idx].frame;
+                DOMAINS[caller_idx].space.pml4_phys
+            }
             AdmExecPhase::Idle => {
                 ACTIVE_DOMAIN_IDX = 0;
                 DOMAINS[0].frame.rax = SyscallError::HardwareFault as i64 as u64;
                 *frame = DOMAINS[0].frame;
                 DOMAINS[0].space.pml4_phys
+            }
+        }
+    }
+}
+
+unsafe fn wake_waiting_domains() {
+    unsafe {
+        for idx in 0..DOMAIN_COUNT {
+            if DOMAINS[idx].state == DomainState::WaitingInput {
+                DOMAINS[idx].state = DomainState::Runnable;
             }
         }
     }
@@ -1504,32 +1721,59 @@ unsafe fn switch_to_next_domain(frame: &mut SyscallFrame, mark_exited: bool) -> 
         DOMAINS[cur_idx].frame = *frame;
         if mark_exited {
             DOMAINS[cur_idx].state = DomainState::Exited;
+            crate::proc::gdi_mgr::revoke_domain_gdi_resources(DOMAINS[cur_idx].id);
         }
 
-        for offset in 1..=DOMAIN_COUNT {
-            let candidate = (cur_idx + offset) % DOMAIN_COUNT;
-            if DOMAINS[candidate].state == DomainState::Runnable {
-                let dom_id = DOMAINS[candidate].id;
-                let is_interactive_ui = matches!(DOMAINS[candidate].role, ProcessRole::AsutraGui);
-                let (verdict, recommended_quantum_ticks) =
-                    crate::proc::shield_evaluate_and_adapt(dom_id, is_interactive_ui);
-                if verdict == crate::proc::ai_shield::BehavioralVerdict::Quarantined {
-                    DOMAINS[candidate].quantum_ticks = 0;
-                    DOMAINS[candidate].state = DomainState::Quarantined;
-                    crate::kprintln!(
-                        "[AI-SHIELD] Quarantined & isolated domain {} (quantum=0)",
-                        dom_id
-                    );
+        if (irq_pending_mask() & (IRQ_BIT_INPUT | IRQ_BIT_TIMER)) != 0 {
+            wake_waiting_domains();
+        }
+
+        loop {
+            let mut has_waiting = false;
+            for offset in 1..=DOMAIN_COUNT {
+                let candidate = (cur_idx + offset) % DOMAIN_COUNT;
+                if DOMAINS[candidate].state == DomainState::WaitingInput {
+                    has_waiting = true;
                     continue;
                 }
-                DOMAINS[candidate].quantum_ticks = recommended_quantum_ticks;
-                if candidate == cur_idx {
-                    return 0;
+                if DOMAINS[candidate].state == DomainState::Runnable {
+                    let dom_id = DOMAINS[candidate].id;
+                    let is_interactive_ui = matches!(DOMAINS[candidate].role, ProcessRole::AsutraGui);
+                    let (verdict, recommended_quantum_ticks) =
+                        crate::proc::shield_evaluate_and_adapt(dom_id, is_interactive_ui);
+                    if verdict == crate::proc::ai_shield::BehavioralVerdict::Quarantined {
+                        DOMAINS[candidate].quantum_ticks = 0;
+                        DOMAINS[candidate].state = DomainState::Quarantined;
+                        crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
+                        crate::kprintln!(
+                            "[AI-SHIELD] Quarantined & isolated domain {} (quantum=0)",
+                            dom_id
+                        );
+                        continue;
+                    }
+                    DOMAINS[candidate].quantum_ticks = recommended_quantum_ticks;
+                    if candidate == cur_idx {
+                        return 0;
+                    }
+                    ACTIVE_DOMAIN_IDX = candidate;
+                    *frame = DOMAINS[candidate].frame;
+                    return DOMAINS[candidate].space.pml4_phys;
                 }
-                ACTIVE_DOMAIN_IDX = candidate;
-                *frame = DOMAINS[candidate].frame;
-                return DOMAINS[candidate].space.pml4_phys;
             }
+
+            if !has_waiting {
+                break;
+            }
+
+            // Event-driven idle sleep: wait for hardware IRQ (timer/input) without busy-polling.
+            while irq_pending_mask() == 0 {
+                halt_until_irq();
+            }
+            if take_irq_pending(IRQ_BIT_INPUT) {
+                let _ = xhci::poll_all_input_sources();
+            }
+            let _ = take_irq_pending(IRQ_BIT_TIMER);
+            wake_waiting_domains();
         }
 
         crate::kprintln!("[KERNEL] All Ring-3 domains exited or quarantined. System idle.");

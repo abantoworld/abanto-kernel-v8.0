@@ -37,7 +37,8 @@ const ADM_ABANTOFS_LOAD_PHYS: u64 = 0x0100_0000;
 const ADM_ABANTOFS_V25_LOAD_PHYS: u64 = 0x0120_0000;
 const ADM_ATA_AHCI_LOAD_PHYS: u64 = 0x0130_0000;
 const ADM_NETSTACK_LOAD_PHYS: u64 = 0x0140_0000;
-const BUMP_START_PHYS: u64 = 0x0150_0000;
+const ADM_ASUTRA_GPU_LOAD_PHYS: u64 = 0x0150_0000;
+const BUMP_START_PHYS: u64 = 0x0160_0000;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -340,6 +341,11 @@ _stage2_start:
     mov esi, dword ptr [0x7EB0]
     mov ecx, dword ptr [0x7EB8]
     mov edi, 0x01400000
+    call load_blob_16
+
+    mov esi, dword ptr [0x7EC0]
+    mov ecx, dword ptr [0x7EC8]
+    mov edi, 0x01500000
     call load_blob_16
 
     # 5. Transition permanently to 32-bit PM -> build 4-level HHDM page tables -> 64-bit LM
@@ -681,6 +687,8 @@ struct AbantoBootManifest {
     adm_ata_ahci_bytes: u64,
     adm_netstack_lba: u64,
     adm_netstack_bytes: u64,
+    adm_asutra_gpu_lba: u64,
+    adm_asutra_gpu_bytes: u64,
 }
 
 #[repr(C, packed)]
@@ -1612,6 +1620,29 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
             revision: 0,
             address: (HHDM_BASE + ADM_NETSTACK_LOAD_PHYS) as *const u8,
             size: manifest.adm_netstack_bytes,
+            path: (HHDM_BASE + p as u64) as *const u8,
+            cmdline: (HHDM_BASE + c as u64) as *const u8,
+            media_type: 0,
+            unused: 0,
+            tftp_ip: 0,
+            tftp_port: 0,
+            partition_index: 0,
+            mbr_disk_id: 0,
+            gpt_disk_uuid: [0; 4],
+            gpt_part_uuid: [0; 4],
+            part_uuid: [0; 4],
+        });
+        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
+        mod_cnt += 1;
+    }
+
+    if manifest.adm_asutra_gpu_bytes > 0 {
+        let p = alloc.alloc_str(b"abanto://samples/asutra_gpu.adm");
+        let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
+        let f = alloc.alloc_bytes(LimineFile {
+            revision: 0,
+            address: (HHDM_BASE + ADM_ASUTRA_GPU_LOAD_PHYS) as *const u8,
+            size: manifest.adm_asutra_gpu_bytes,
             path: (HHDM_BASE + p as u64) as *const u8,
             cmdline: (HHDM_BASE + c as u64) as *const u8,
             media_type: 0,

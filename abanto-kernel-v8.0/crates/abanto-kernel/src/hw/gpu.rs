@@ -77,10 +77,12 @@ impl DecodedShaderProgram {
 
 pub struct ScanoutTarget {
     pub gop_virt: *mut u32,
+    pub gop_phys: u64,
     pub backbuf_virt: *mut u32,
     pub width: u32,
     pub height: u32,
     pub gop_pitch_pixels: u32,
+    pub gop_pitch_bytes: u32,
     pub bpp: u32,
     pub ring_phys: u64,
     pub ring_pages: usize,
@@ -88,6 +90,10 @@ pub struct ScanoutTarget {
     pub dirty_tiles: [u64; MAX_TILES_Y],
     pub tiles_x: usize,
     pub tiles_y: usize,
+    pub prev_cursor_x: i32,
+    pub prev_cursor_y: i32,
+    pub cursor_saved: bool,
+    pub cursor_bg: [u32; 12 * 16],
 }
 
 static mut GPU_BACKEND: Option<ScanoutTarget> = None;
@@ -98,6 +104,12 @@ pub fn init_gpu_backend(fb: &Framebuffer) -> Option<(u64, usize)> {
     let ring_phys = alloc_contiguous_frames(ring_pages)?;
     let hhdm = hhdm_offset();
     let ring_ptr = (hhdm + ring_phys) as *mut AsutraCommandRing;
+    let fb_vaddr = fb.address as u64;
+    let gop_phys = if fb_vaddr >= hhdm {
+        fb_vaddr - hhdm
+    } else {
+        fb_vaddr
+    };
 
     let w = (fb.width as u32).min(4096);
     let h = (fb.height as u32).min(2304);
@@ -116,10 +128,12 @@ pub fn init_gpu_backend(fb: &Framebuffer) -> Option<(u64, usize)> {
         (*ring_ptr).init_in_place(w, h, fb.pitch as u32, fb.bpp as u32);
         GPU_BACKEND = Some(ScanoutTarget {
             gop_virt: fb.address as *mut u32,
+            gop_phys,
             backbuf_virt,
             width: w,
             height: h,
             gop_pitch_pixels: (fb.pitch as u32) / 4,
+            gop_pitch_bytes: fb.pitch as u32,
             bpp: fb.bpp as u32,
             ring_phys,
             ring_pages,
@@ -127,10 +141,93 @@ pub fn init_gpu_backend(fb: &Framebuffer) -> Option<(u64, usize)> {
             dirty_tiles: [u64::MAX; MAX_TILES_Y],
             tiles_x,
             tiles_y,
+            prev_cursor_x: 0,
+            prev_cursor_y: 0,
+            cursor_saved: false,
+            cursor_bg: [0u32; 12 * 16],
         });
     }
 
     Some((ring_phys, ring_pages))
+}
+
+/// Returns `(gop_phys, width, height, pitch_bytes, bpp)` when GOP is active.
+pub fn gop_fb_info() -> Option<(u64, u32, u32, u32, u32)> {
+    unsafe {
+        (*core::ptr::addr_of!(GPU_BACKEND)).as_ref().map(|t| {
+            (
+                t.gop_phys,
+                t.width,
+                t.height,
+                t.gop_pitch_bytes,
+                t.bpp,
+            )
+        })
+    }
+}
+
+/// Presents a contiguous ARGB32/BGRA32 rectangle from kernel/HHDM source buffer to GOP scanout.
+///
+/// # Safety
+/// Caller must ensure `src_ptr` points to a valid `src_stride_px * src_h` pixel buffer.
+pub unsafe fn gop_present_argb32(
+    src_ptr: *const u32,
+    src_w: u32,
+    src_h: u32,
+    src_stride_px: u32,
+    dirty_x: u32,
+    dirty_y: u32,
+    dirty_w: u32,
+    dirty_h: u32,
+) {
+    if src_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let Some(target) = (*core::ptr::addr_of_mut!(GPU_BACKEND)).as_mut() else {
+            return;
+        };
+        let x0 = dirty_x.min(target.width).min(src_w);
+        let y0 = dirty_y.min(target.height).min(src_h);
+        let w = if dirty_w == 0 { target.width.min(src_w) } else { dirty_w };
+        let h = if dirty_h == 0 { target.height.min(src_h) } else { dirty_h };
+        let x1 = x0.saturating_add(w).min(target.width).min(src_w);
+        let y1 = y0.saturating_add(h).min(target.height).min(src_h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let span = (x1 - x0) as usize;
+        let pairs = span / 2;
+        for py in y0..y1 {
+            let src_off = (py * src_stride_px + x0) as usize;
+            let dst_off = (py * target.gop_pitch_pixels + x0) as usize;
+            let src64 = src_ptr.add(src_off) as *const u64;
+            let dst64 = target.gop_virt.add(dst_off) as *mut u64;
+            let bb64 = target.backbuf_virt.add((py * target.width + x0) as usize) as *mut u64;
+            for i in 0..pairs {
+                let px64 = core::ptr::read(src64.add(i));
+                core::ptr::write(bb64.add(i), px64);
+                core::ptr::write_volatile(dst64.add(i), px64);
+            }
+            if (span & 1) != 0 {
+                let tail = span - 1;
+                let px = core::ptr::read(src_ptr.add(src_off + tail));
+                core::ptr::write(target.backbuf_virt.add((py * target.width + x0) as usize + tail), px);
+                core::ptr::write_volatile(target.gop_virt.add(dst_off + tail), px);
+            }
+        }
+    }
+}
+
+/// Blits the hardware-style fallback cursor directly to the GOP scanout at `(cx, cy)`.
+pub fn gop_draw_cursor_fallback(cx: i32, cy: i32) {
+    unsafe {
+        let Some(target) = (*core::ptr::addr_of_mut!(GPU_BACKEND)).as_mut() else {
+            return;
+        };
+        rasterize_cursor_sprite(target, cx, cy, 0xFFFF_FFFF, 0xFF0F_172A, 0);
+        blit_dirty_tiles_to_gop(target);
+    }
 }
 
 pub fn drain_command_ring() -> usize {
@@ -170,6 +267,7 @@ fn mark_dirty_rect(target: &mut ScanoutTarget, x0: u32, y0: u32, x1: u32, y1: u3
 fn execute_gpu_command(target: &mut ScanoutTarget, ring: &AsutraCommandRing, cmd: &AsutraGpuCommand) {
     match cmd.opcode {
         x if x == AsutraOpcode::ClearScanout as u32 => {
+            target.cursor_saved = false;
             let color = cmd.primary_color;
             let wide = ((color as u64) << 32) | (color as u64);
             let total_pixels = (target.width as usize) * (target.height as usize);
@@ -191,12 +289,21 @@ fn execute_gpu_command(target: &mut ScanoutTarget, ring: &AsutraCommandRing, cmd
             target.shaders[slot] = DecodedShaderProgram::decode(&cmd.payload, len);
         }
         x if x == AsutraOpcode::DrawSpatialPanel as u32 || x == AsutraOpcode::DrawComputeQuad as u32 => {
+            target.cursor_saved = false;
             rasterize_sdf_glass_panel(target, cmd);
         }
         x if x == AsutraOpcode::DrawCursor as u32 => {
-            rasterize_cursor_sprite(target, cmd.x, cmd.y, cmd.primary_color, cmd.secondary_color);
+            rasterize_cursor_sprite(
+                target,
+                cmd.x,
+                cmd.y,
+                cmd.primary_color,
+                cmd.secondary_color,
+                cmd.flags,
+            );
         }
         x if x == AsutraOpcode::DrawText as u32 => {
+            target.cursor_saved = false;
             let len = (cmd.payload_len as usize).min(ASUTRA_SHADER_INLINE_BYTES);
             rasterize_text_run(target, cmd.x, cmd.y, cmd.primary_color, cmd.flags.clamp(1, 3), &cmd.payload[..len]);
         }
@@ -254,15 +361,72 @@ fn rasterize_sdf_glass_panel(target: &mut ScanoutTarget, cmd: &AsutraGpuCommand)
             cmd.primary_color
         };
         let row_offset = (py * target.width) as usize;
+        let in_corner_band = radius > 0 && (rel_y < radius || rel_y >= span_y - radius);
+        let is_tb_edge = py == y0 || py + 1 == y1;
+
+        // Fast 64-bit SWAR path for interior non-corner scanlines
+        if !in_corner_band && !is_tb_edge {
+            let draw_lr_border = prog.border_hairline;
+            let inner_x0 = if draw_lr_border { x0 + 1 } else { x0 };
+            let inner_x1 = if draw_lr_border { x1.saturating_sub(1) } else { x1 };
+            unsafe {
+                if draw_lr_border {
+                    let b_ptr = target.backbuf_virt.add(row_offset + x0 as usize);
+                    if panel_alpha >= 255 {
+                        core::ptr::write(b_ptr, cmd.secondary_color);
+                    } else {
+                        let bg = core::ptr::read(b_ptr);
+                        core::ptr::write(b_ptr, alpha_blend_argb(bg, cmd.secondary_color, panel_alpha));
+                    }
+                    if x1 - 1 > x0 {
+                        let r_ptr = target.backbuf_virt.add(row_offset + (x1 - 1) as usize);
+                        if panel_alpha >= 255 {
+                            core::ptr::write(r_ptr, cmd.secondary_color);
+                        } else {
+                            let bg = core::ptr::read(r_ptr);
+                            core::ptr::write(r_ptr, alpha_blend_argb(bg, cmd.secondary_color, panel_alpha));
+                        }
+                    }
+                }
+                if inner_x1 > inner_x0 {
+                    let span_in = (inner_x1 - inner_x0) as usize;
+                    let base = target.backbuf_virt.add(row_offset + inner_x0 as usize);
+                    let fg_pair = ((row_color as u64) << 32) | (row_color as u64);
+                    let mut i = 0usize;
+                    if panel_alpha >= 255 {
+                        while i + 2 <= span_in {
+                            core::ptr::write_unaligned(base.add(i) as *mut u64, fg_pair);
+                            i += 2;
+                        }
+                        if i < span_in {
+                            core::ptr::write(base.add(i), row_color);
+                        }
+                    } else {
+                        while i + 2 <= span_in {
+                            let p = base.add(i) as *mut u64;
+                            let bg_pair = core::ptr::read_unaligned(p);
+                            core::ptr::write_unaligned(p, alpha_blend_dual_swar(bg_pair, fg_pair, panel_alpha));
+                            i += 2;
+                        }
+                        if i < span_in {
+                            let p = base.add(i);
+                            let bg = core::ptr::read(p);
+                            core::ptr::write(p, alpha_blend_argb(bg, row_color, panel_alpha));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         for px in x0..x1 {
             let rel_x = px - x0;
 
             // Signed Distance Field (SDF) evaluation in the 4 corner quadrants
-            let mut is_border = py == y0 || py + 1 == y1 || px == x0 || px + 1 == x1;
+            let mut is_border = is_tb_edge || px == x0 || px + 1 == x1;
             let mut edge_alpha = panel_alpha;
 
-            if radius > 0 {
+            if in_corner_band {
                 let cx = if rel_x < radius {
                     (radius - 1 - rel_x) as i32
                 } else if rel_x >= span_x - radius {
@@ -311,9 +475,16 @@ fn rasterize_sdf_glass_panel(target: &mut ScanoutTarget, cmd: &AsutraGpuCommand)
     mark_dirty_rect(target, x0, y0, x1, y1);
 }
 
-fn rasterize_cursor_sprite(target: &mut ScanoutTarget, cx: i32, cy: i32, fill: u32, border: u32) {
-    // 12x16 sharp hardware-style pointer bitmap (1=border, 2=fill, 0=transparent)
-    const CURSOR: [[u8; 12]; 16] = [
+fn rasterize_cursor_sprite(
+    target: &mut ScanoutTarget,
+    cx: i32,
+    cy: i32,
+    fill: u32,
+    border: u32,
+    shape: u32,
+) {
+    // 12x16 sharp hardware-style pointer bitmaps (1=border, 2=fill, 0=transparent)
+    const CURSOR_ARROW: [[u8; 12]; 16] = [
         [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -331,8 +502,156 @@ fn rasterize_cursor_sprite(target: &mut ScanoutTarget, cx: i32, cy: i32, fill: u
         [0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0],
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     ];
+    const CURSOR_HAND: [[u8; 12]; 16] = [
+        [0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 2, 1, 1, 1, 1, 0, 0, 0],
+        [0, 0, 1, 2, 2, 1, 2, 1, 2, 1, 1, 0],
+        [1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+        [1, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+        [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+        [0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+        [0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0],
+        [0, 0, 1, 2, 2, 2, 2, 2, 2, 2, 1, 0],
+        [0, 0, 1, 2, 2, 2, 2, 2, 2, 1, 0, 0],
+        [0, 0, 0, 1, 2, 2, 2, 2, 2, 1, 0, 0],
+        [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    const CURSOR_IBEAM: [[u8; 12]; 16] = [
+        [0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0],
+        [0, 1, 2, 2, 1, 2, 2, 1, 0, 0, 0, 0],
+        [0, 0, 1, 1, 2, 1, 1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 1, 2, 1, 1, 0, 0, 0, 0, 0],
+        [0, 1, 2, 2, 1, 2, 2, 1, 0, 0, 0, 0],
+        [0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    const CURSOR_RESIZE_DIAG: [[u8; 12]; 16] = [
+        [1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0],
+        [1, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+        [1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+        [1, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+        [1, 2, 1, 2, 2, 2, 1, 0, 0, 0, 0, 0],
+        [1, 1, 0, 1, 2, 2, 2, 1, 0, 0, 0, 0],
+        [0, 0, 0, 0, 1, 2, 2, 2, 1, 0, 1, 1],
+        [0, 0, 0, 0, 0, 1, 2, 2, 2, 1, 2, 1],
+        [0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 1],
+        [0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 1],
+        [0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 1],
+        [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    const CURSOR_RESIZE_EW: [[u8; 12]; 16] = [
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0],
+        [0, 0, 1, 2, 1, 0, 0, 1, 2, 1, 0, 0],
+        [0, 1, 2, 2, 1, 1, 1, 1, 2, 2, 1, 0],
+        [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+        [0, 1, 2, 2, 1, 1, 1, 1, 2, 2, 1, 0],
+        [0, 0, 1, 2, 1, 0, 0, 1, 2, 1, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    const CURSOR_RESIZE_NS: [[u8; 12]; 16] = [
+        [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+        [1, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
+        [1, 1, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+        [1, 1, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0],
+        [1, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
+        [0, 1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    let cursor_bitmap: &[[u8; 12]; 16] = match shape {
+        1 => &CURSOR_HAND,
+        2 => &CURSOR_IBEAM,
+        3 => &CURSOR_RESIZE_DIAG,
+        4 => &CURSOR_RESIZE_EW,
+        5 => &CURSOR_RESIZE_NS,
+        _ => &CURSOR_ARROW,
+    };
 
-    for (dy, row) in CURSOR.iter().enumerate() {
+    // Restore previous 12x16 background patch before moving cursor
+    if target.cursor_saved {
+        let old_x = target.prev_cursor_x;
+        let old_y = target.prev_cursor_y;
+        for dy in 0..16i32 {
+            let py = old_y + dy;
+            if py < 0 || py >= target.height as i32 {
+                continue;
+            }
+            for dx in 0..12i32 {
+                let px = old_x + dx;
+                if px < 0 || px >= target.width as i32 {
+                    continue;
+                }
+                let saved = target.cursor_bg[(dy as usize) * 12 + (dx as usize)];
+                unsafe {
+                    let idx = (py as u32 * target.width + px as u32) as usize;
+                    core::ptr::write(target.backbuf_virt.add(idx), saved);
+                }
+            }
+        }
+        let ox0 = old_x.max(0) as u32;
+        let oy0 = old_y.max(0) as u32;
+        let ox1 = ox0.saturating_add(12).min(target.width);
+        let oy1 = oy0.saturating_add(16).min(target.height);
+        mark_dirty_rect(target, ox0, oy0, ox1, oy1);
+    }
+
+    // Save clean 12x16 background under the new cursor position
+    for dy in 0..16i32 {
+        let py = cy + dy;
+        if py < 0 || py >= target.height as i32 {
+            continue;
+        }
+        for dx in 0..12i32 {
+            let px = cx + dx;
+            if px < 0 || px >= target.width as i32 {
+                continue;
+            }
+            unsafe {
+                let idx = (py as u32 * target.width + px as u32) as usize;
+                target.cursor_bg[(dy as usize) * 12 + (dx as usize)] =
+                    core::ptr::read(target.backbuf_virt.add(idx));
+            }
+        }
+    }
+    target.prev_cursor_x = cx;
+    target.prev_cursor_y = cy;
+    target.cursor_saved = true;
+
+    for (dy, row) in cursor_bitmap.iter().enumerate() {
         let py = cy + dy as i32;
         if py < 0 || py >= target.height as i32 {
             continue;
@@ -404,6 +723,23 @@ fn blit_dirty_tiles_to_gop(target: &mut ScanoutTarget) {
             }
         }
     }
+}
+
+#[inline(always)]
+fn alpha_blend_dual_swar(bg_pair: u64, fg_pair: u64, alpha: u32) -> u64 {
+    let a = alpha.min(255) as u64;
+    let inv = 255u64 - a;
+    const MASK_RB: u64 = 0x00FF_00FF_00FF_00FF;
+    const MASK_G_SHIFTED: u64 = 0x0000_00FF_0000_00FF;
+    const MASK_G_OUT: u64 = 0x0000_FF00_0000_FF00;
+    const MASK_ALPHA_OPAQUE: u64 = 0xFF00_0000_FF00_0000;
+    let bg_rb = bg_pair & MASK_RB;
+    let fg_rb = fg_pair & MASK_RB;
+    let rb = ((fg_rb * a + bg_rb * inv) >> 8) & MASK_RB;
+    let bg_g = (bg_pair >> 8) & MASK_G_SHIFTED;
+    let fg_g = (fg_pair >> 8) & MASK_G_SHIFTED;
+    let g = (fg_g * a + bg_g * inv) & MASK_G_OUT;
+    MASK_ALPHA_OPAQUE | rb | g
 }
 
 #[inline]

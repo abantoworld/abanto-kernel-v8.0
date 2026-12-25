@@ -411,24 +411,34 @@ fn decode_and_emit(st: &mut Ps2MouseState, push_fn: PushInputEventFn) -> usize {
     let b2 = st.pkt[2];
     let b3 = st.pkt[3];
 
-    // Bit 3 (0x08) must be set; discard corrupted/overflowed packets.
-    if (b0 & 0x08) == 0 || (b0 & 0xC0) != 0 {
+    // Bit 3 (0x08) must be set; discard corrupted sync frames.
+    if (b0 & 0x08) == 0 {
         return 0;
     }
 
     let buttons = b0 & 0x07;
 
     // 9-bit signed relative deltas with Y-axis inverted so upward motion yields negative screen Y.
-    let mut dx = b1 as i16;
-    if (b0 & 0x10) != 0 {
-        dx |= -256i16;
-    }
-    let mut dy_raw = b2 as i16;
-    if (b0 & 0x20) != 0 {
-        dy_raw |= -256i16;
-    }
-    let dx = dx.clamp(-256, 256);
-    let dy = (-dy_raw).clamp(-256, 256);
+    // On overflow (bits 6/7), clamp to max signed swipe magnitude instead of dropping the packet.
+    let dx = if (b0 & 0x40) != 0 {
+        if (b0 & 0x10) != 0 { -127i16 } else { 127i16 }
+    } else {
+        let mut v = b1 as i16;
+        if (b0 & 0x10) != 0 {
+            v |= -256i16;
+        }
+        v.clamp(-127, 127)
+    };
+    let dy_raw = if (b0 & 0x80) != 0 {
+        if (b0 & 0x20) != 0 { -127i16 } else { 127i16 }
+    } else {
+        let mut v = b2 as i16;
+        if (b0 & 0x20) != 0 {
+            v |= -256i16;
+        }
+        v.clamp(-127, 127)
+    };
+    let dy = (-dy_raw).clamp(-127, 127);
 
     let mut emitted = 0usize;
 

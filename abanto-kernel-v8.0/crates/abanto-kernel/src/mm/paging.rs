@@ -7,7 +7,43 @@ pub const FLAG_WRITABLE: u64 = 1 << 1;
 pub const FLAG_USER: u64 = 1 << 2;
 pub const FLAG_WRITE_THROUGH: u64 = 1 << 3;
 pub const FLAG_CACHE_DISABLE: u64 = 1 << 4;
+pub const FLAG_PAT: u64 = 1 << 7;
+/// PAT index 4 (`PAT=1, PCD=0, PWT=0`) programmed to Write-Combining (`0x01`) by `init_pat_wc()`.
+pub const FLAG_WRITE_COMBINING: u64 = FLAG_PAT;
+pub const FLAG_BORROWED: u64 = 1 << 9;
 pub const FLAG_NO_EXECUTE: u64 = 1 << 63;
+
+const IA32_PAT_MSR: u32 = 0x277;
+static PAT_WC_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Programs `IA32_PAT` entry PA4 (bits 39:32) to Write-Combining (`0x01`),
+/// preserving all other reset default memory-type entries (PA0..PA3, PA5..PA7).
+pub fn init_pat_wc() {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let max_std = core::arch::x86_64::__cpuid(0x0000_0000).eax;
+        if max_std >= 1 {
+            let leaf1 = core::arch::x86_64::__cpuid(0x0000_0001);
+            // CPUID.01H:EDX[16] indicates PAT MSR support.
+            if (leaf1.edx & (1 << 16)) != 0 {
+                let pat = crate::arch::cpu::rdmsr(IA32_PAT_MSR);
+                let new_pat = (pat & !(0xFFu64 << 32)) | (0x01u64 << 32);
+                crate::arch::cpu::wrmsr(IA32_PAT_MSR, new_pat);
+                PAT_WC_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Returns `FLAG_WRITE_COMBINING` if `IA32_PAT` WC entry PA4 is active, else `FLAG_WRITE_THROUGH`.
+#[inline(always)]
+pub fn write_combining_flags() -> u64 {
+    if PAT_WC_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+        FLAG_WRITE_COMBINING
+    } else {
+        FLAG_WRITE_THROUGH
+    }
+}
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -189,7 +225,9 @@ impl AddressSpace {
                         let pt = &*((hhdm + pt_phys) as *const PageTable);
                         for i1 in 0..512 {
                             let e1 = pt.entries[i1];
-                            if (e1 & FLAG_PRESENT) != 0 && (e1 & FLAG_CACHE_DISABLE) == 0 {
+                            if (e1 & FLAG_PRESENT) != 0
+                                && (e1 & (FLAG_CACHE_DISABLE | FLAG_BORROWED)) == 0
+                            {
                                 let sev_mask = crate::proc::enclave_sev_mask();
                                 crate::mm::frame::free_frame((e1 & ADDR_MASK) & !sev_mask);
                             }

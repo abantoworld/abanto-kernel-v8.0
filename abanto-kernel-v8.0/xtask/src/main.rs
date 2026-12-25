@@ -63,6 +63,7 @@ const ADM_ID_NETSTACK: u16 = 212;
 const ADM_ID_PS2_MOUSE: u16 = 213;
 const ADM_ID_USB_XHCI_HID: u16 = 214;
 const ADM_ID_HYBRID_INPUT: u16 = 215;
+const ADM_ID_ASUTRA_GPU: u16 = 217;
 const AEP_ID_CHROME: u16 = 203;
 const AEP_ID_KEYBOARD: u16 = 204;
 
@@ -565,6 +566,28 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         );
     }
 
+    if !incremental || !build_dir.join("asutra_gpu.adm").exists() {
+        let gpu_ld = root.join("crates/driver-asutra-gpu/driver-adm.ld");
+        let gpu_flags = format!(
+            "-C link-arg=-T{} -C relocation-model=static -C code-model=small",
+            gpu_ld.display()
+        );
+        let gpu_elf = cargo_build_crate(
+            root,
+            "driver-asutra-gpu",
+            "x86_64-unknown-none",
+            opts.release,
+            &gpu_flags,
+        );
+        pack_adm_file(
+            &gpu_elf,
+            &build_dir.join("asutra_gpu.adm"),
+            ADM_ID_ASUTRA_GPU,
+            0x1AF4,
+            0x1050,
+        );
+    }
+
     if !incremental || !build_dir.join("chrome.aep").exists() {
         let chr_ld = root.join("crates/app-chrome/app-aep.ld");
         let chr_flags = format!(
@@ -624,6 +647,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
     let adm_ps2_mouse_bytes = fs::read(build_dir.join("ps2_mouse.adm")).expect("read ps2_mouse.adm");
     let adm_usb_hid_bytes = fs::read(build_dir.join("usb_xhci_hid.adm")).expect("read usb_xhci_hid.adm");
     let adm_hybrid_input_bytes = fs::read(build_dir.join("hybrid_input.adm")).expect("read hybrid_input.adm");
+    let adm_asutra_gpu_bytes = fs::read(build_dir.join("asutra_gpu.adm")).expect("read asutra_gpu.adm");
     let aep_chrome_bytes = fs::read(build_dir.join("chrome.aep")).expect("read chrome.aep");
     let aep_keyboard_bytes = fs::read(build_dir.join("keyboard.aep")).expect("read keyboard.aep");
     let bios_elf = fs::read(build_dir.join("abanto-bios-boot.elf")).expect("read abanto-bios-boot.elf");
@@ -654,6 +678,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         &adm_ps2_mouse_bytes,
         &adm_usb_hid_bytes,
         &adm_hybrid_input_bytes,
+        &adm_asutra_gpu_bytes,
         &aep_chrome_bytes,
         &aep_keyboard_bytes,
     );
@@ -671,6 +696,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
          - build/ps2_mouse.adm     ({} bytes, magic=ADM8, id=213, fnv64={:#018x})\n  \
          - build/usb_xhci_hid.adm  ({} bytes, magic=ADM8, id=214, fnv64={:#018x})\n  \
          - build/hybrid_input.adm  ({} bytes, magic=ADM8, id=215, fnv64={:#018x})\n  \
+         - build/asutra_gpu.adm    ({} bytes, magic=ADM8, id=217, fnv64={:#018x})\n  \
          - build/audio.adm         ({} bytes, magic=ADM8, fnv64={:#018x})\n  \
          - build/audio_v2.adm      ({} bytes, magic=ADM8, fnv64={:#018x})\n  \
          - build/videoplayer.aep   ({} bytes, magic=AEP8, fnv64={:#018x})\n  \
@@ -701,6 +727,8 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         read_u64_le(&adm_usb_hid_bytes, 24),
         adm_hybrid_input_bytes.len(),
         read_u64_le(&adm_hybrid_input_bytes, 24),
+        adm_asutra_gpu_bytes.len(),
+        read_u64_le(&adm_asutra_gpu_bytes, 24),
         adm_v1_bytes.len(),
         read_u64_le(&adm_v1_bytes, 24),
         adm_v2_bytes.len(),
@@ -720,23 +748,44 @@ fn run_build(root: &Path, opts: &BuildOptions) {
 
 fn run_qemu(root: &Path) {
     let img = root.join("build/abanto.img");
+    let use_std_vga = env::var("ABANTO_QEMU_VGA")
+        .map(|v| v == "std")
+        .unwrap_or(false);
+    let mut args: Vec<String> = vec![
+        "-machine".into(),
+        "pc".into(),
+        "-cpu".into(),
+        "Skylake-Server,+pku".into(),
+    ];
+    if use_std_vga {
+        args.extend(["-vga".into(), "std".into()]);
+    } else {
+        args.extend(["-vga".into(), "none".into(), "-device".into(), "virtio-gpu-pci".into()]);
+    }
+    args.extend([
+        "-m".into(),
+        "256M".into(),
+        "-smp".into(),
+        "4".into(),
+        "-drive".into(),
+        format!("format=raw,file={}", img.display()),
+        "-netdev".into(),
+        "user,id=n0".into(),
+        "-device".into(),
+        "e1000e,netdev=n0".into(),
+        "-device".into(),
+        "qemu-xhci".into(),
+        "-device".into(),
+        "usb-tablet".into(),
+        "-boot".into(),
+        "c".into(),
+        "-serial".into(),
+        "stdio".into(),
+        "-no-reboot".into(),
+    ]);
     let status = Command::new("qemu-system-x86_64")
         .current_dir(root)
-        .args([
-            "-machine", "pc",
-            "-cpu", "Skylake-Server,+pku",
-            "-vga", "std",
-            "-m", "256M",
-            "-smp", "4",
-            "-drive", &format!("format=raw,file={}", img.display()),
-            "-netdev", "user,id=n0",
-            "-device", "e1000e,netdev=n0",
-            "-device", "qemu-xhci",
-            "-device", "usb-tablet",
-            "-boot", "c",
-            "-serial", "stdio",
-            "-no-reboot",
-        ])
+        .args(&args)
         .status()
         .unwrap_or_else(|e| {
             eprintln!("[xtask] Failed to start qemu-system-x86_64: {e}");
@@ -1838,6 +1887,7 @@ fn assemble_hybrid_disk_image(
     adm_ps2_mouse_bytes: &[u8],
     adm_usb_hid_bytes: &[u8],
     adm_hybrid_input_bytes: &[u8],
+    adm_asutra_gpu_bytes: &[u8],
     aep_chrome_bytes: &[u8],
     aep_keyboard_bytes: &[u8],
 ) {
@@ -1856,6 +1906,7 @@ fn assemble_hybrid_disk_image(
         adm_abantofs_v25_lba,
         adm_ata_ahci_lba,
         adm_netstack_lba,
+        adm_asutra_gpu_lba,
     ) = {
         let mut fat = Fat32Builder::new(&mut disk);
         fat.format_headers();
@@ -1887,6 +1938,7 @@ fn assemble_hybrid_disk_image(
         let (ps2_c, _) = fat.write_file(adm_ps2_mouse_bytes);
         let (hid_c, _) = fat.write_file(adm_usb_hid_bytes);
         let (hyb_c, _) = fat.write_file(adm_hybrid_input_bytes);
+        let (gpu_c, gpu_lba) = fat.write_file(adm_asutra_gpu_bytes);
         let (chr_c, _) = fat.write_file(aep_chrome_bytes);
         let (kb_c, _) = fat.write_file(aep_keyboard_bytes);
 
@@ -1947,6 +1999,7 @@ fn assemble_hybrid_disk_image(
                 FatDirItem { name: "chrome.aep".into(), sfn_idx: 11, is_dir: false, cluster: chr_c, size: aep_chrome_bytes.len() as u32 },
                 FatDirItem { name: "keyboard.aep".into(), sfn_idx: 12, is_dir: false, cluster: kb_c, size: aep_keyboard_bytes.len() as u32 },
                 FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 13, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
+                FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 14, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
             ],
         );
         fat.write_dir_entries(
@@ -1977,6 +2030,7 @@ fn assemble_hybrid_disk_image(
                 FatDirItem { name: "ps2_mouse.adm".into(), sfn_idx: 5, is_dir: false, cluster: ps2_c, size: adm_ps2_mouse_bytes.len() as u32 },
                 FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 6, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
                 FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 7, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
+                FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 8, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
             ],
         );
         fat.write_dir_entries(
@@ -2002,6 +2056,7 @@ fn assemble_hybrid_disk_image(
             afs2_lba as u64,
             ata_lba as u64,
             net_lba as u64,
+            gpu_lba as u64,
         )
     };
 
@@ -2022,6 +2077,7 @@ fn assemble_hybrid_disk_image(
             ("/samples/ps2_mouse.adm", adm_ps2_mouse_bytes),
             ("/samples/usb_xhci_hid.adm", adm_usb_hid_bytes),
             ("/samples/hybrid_input.adm", adm_hybrid_input_bytes),
+            ("/samples/asutra_gpu.adm", adm_asutra_gpu_bytes),
             ("/samples/chrome.aep", aep_chrome_bytes),
             ("/samples/keyboard.aep", aep_keyboard_bytes),
             ("/system/drivers/abantofs.adm", adm_abantofs_bytes),
@@ -2031,6 +2087,7 @@ fn assemble_hybrid_disk_image(
             ("/system/drivers/ps2_mouse.adm", adm_ps2_mouse_bytes),
             ("/system/drivers/usb_xhci_hid.adm", adm_usb_hid_bytes),
             ("/system/drivers/hybrid_input.adm", adm_hybrid_input_bytes),
+            ("/system/drivers/asutra_gpu.adm", adm_asutra_gpu_bytes),
             ("/updates/abantofs_v25.adm", adm_abantofs_v25_bytes),
         ],
     );
@@ -2075,6 +2132,8 @@ fn assemble_hybrid_disk_image(
     disk[m_off + 168..m_off + 176].copy_from_slice(&(adm_ata_ahci_bytes.len() as u64).to_le_bytes());
     disk[m_off + 176..m_off + 184].copy_from_slice(&adm_netstack_lba.to_le_bytes());
     disk[m_off + 184..m_off + 192].copy_from_slice(&(adm_netstack_bytes.len() as u64).to_le_bytes());
+    disk[m_off + 192..m_off + 200].copy_from_slice(&adm_asutra_gpu_lba.to_le_bytes());
+    disk[m_off + 200..m_off + 208].copy_from_slice(&(adm_asutra_gpu_bytes.len() as u64).to_le_bytes());
 
     let s2_off = STAGE2_LBA * SECTOR_SIZE;
     disk[s2_off..s2_off + stage2_bin.len()].copy_from_slice(stage2_bin);

@@ -17,8 +17,12 @@ members = [
     "crates/driver-ps2-mouse",
     "crates/driver-usb-hid",
     "crates/driver-hybrid-input",
+    "crates/driver-asutra-gpu",
     "crates/app-chrome",
     "crates/app-keyboard",
+    "crates/abanto-sdk",
+    "crates/driver-disk-setup",
+    "crates/app-setup",
 ]
 
 [workspace.package]

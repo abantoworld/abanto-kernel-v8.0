@@ -1,6 +1,54 @@
 //! x86_64 GDT, 64-bit TSS, IDT, SYSCALL/SYSRET Context-Switch Trampoline, and Ring-3 Entry
 
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub const IRQ_BIT_TIMER: u64 = 1 << 0;
+pub const IRQ_BIT_INPUT: u64 = 1 << 1;
+
+static TIMER_IRQ_TICKS: AtomicU64 = AtomicU64::new(0);
+static IRQ_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+pub fn timer_irq_ticks() -> u64 {
+    TIMER_IRQ_TICKS.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
+pub fn irq_pending_mask() -> u64 {
+    IRQ_PENDING_MASK.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub fn take_irq_pending(bits: u64) -> bool {
+    (IRQ_PENDING_MASK.fetch_and(!bits, Ordering::AcqRel) & bits) != 0
+}
+
+#[inline(always)]
+pub fn clear_irq_pending() {
+    IRQ_PENDING_MASK.store(0, Ordering::Release);
+}
+
+#[inline(always)]
+pub fn signal_irq_wake(bits: u64) {
+    IRQ_PENDING_MASK.fetch_or(bits, Ordering::Release);
+}
+
+/// Atomically enables interrupts for a single `hlt` cycle and disables them on wake.
+///
+/// # Safety
+/// Must be called from Ring-0 with interrupts disabled (`IF=0`).
+#[inline(always)]
+pub unsafe fn halt_until_irq() {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        // On x86_64, `sti` defers interrupt delivery until after the following instruction,
+        // so `sti; hlt` avoids the lost-wakeup race.
+        core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    core::hint::spin_loop();
+}
 
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
@@ -258,8 +306,8 @@ pub fn init_gdt_tss_idt_and_syscall() {
         IDT.entries[13].set_handler(gp_handler as *const () as u64, 0, false);
         IDT.entries[14].set_handler(pf_handler as *const () as u64, 0, false);
 
-        // Remap legacy 8259A PIC to vectors 0x20..0x2F and mask all IRQs so IRQ0
-        // cannot fire on vector 0x08 (colliding with #DF) when Ring-3 enables IF=1.
+        // Remap legacy 8259A PIC to vectors 0x20..0x2F and unmask only IRQ0 (timer),
+        // IRQ1 (keyboard), IRQ2 (slave cascade), and IRQ12 (pointer) for event-driven wake.
         remap_and_mask_pic();
         let master_irq = pic_master_irq_handler as *const () as u64;
         let slave_irq = pic_slave_irq_handler as *const () as u64;
@@ -272,6 +320,9 @@ pub fn init_gdt_tss_idt_and_syscall() {
             IDT.entries[vec].set_handler(slave_irq, 0, false);
             vec += 1;
         }
+        IDT.entries[32].set_handler(irq0_timer_handler as *const () as u64, 0, false);
+        IDT.entries[33].set_handler(irq1_input_handler as *const () as u64, 0, false);
+        IDT.entries[44].set_handler(irq12_input_handler as *const () as u64, 0, false);
 
         let idtr = DescriptorTablePtr {
             limit: (size_of::<IdtTable>() - 1) as u16,
@@ -287,6 +338,16 @@ pub fn init_gdt_tss_idt_and_syscall() {
         const IA32_FMASK: u32 = 0xC000_0084;
         const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        {
+            let mut cr4: u64;
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+            let cleared = cr4 & !((1u64 << 20) | (1u64 << 21));
+            if cleared != cr4 {
+                core::arch::asm!("mov cr4, {}", in(reg) cleared, options(nomem, nostack));
+            }
+        }
+
         let efer = rdmsr(IA32_EFER);
         wrmsr(IA32_EFER, efer | 1 | (1 << 11));
         let star = ((0x0010u64) << 48) | ((KERNEL_CS as u64) << 32);
@@ -294,6 +355,7 @@ pub fn init_gdt_tss_idt_and_syscall() {
         wrmsr(IA32_LSTAR, syscall_trampoline as *const () as u64);
         wrmsr(IA32_FMASK, 0x200);
         wrmsr(IA32_KERNEL_GS_BASE, core::ptr::addr_of!(CPU_SYSCALL_SCRATCH) as u64);
+        crate::mm::paging::init_pat_wc();
     }
 }
 
@@ -366,6 +428,16 @@ pub unsafe fn load_ap_gdt_tss_idt_and_syscall(
         const IA32_FMASK: u32 = 0xC000_0084;
         const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
+        #[cfg(all(target_arch = "x86_64", not(kani)))]
+        {
+            let mut cr4: u64;
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+            let cleared = cr4 & !((1u64 << 20) | (1u64 << 21));
+            if cleared != cr4 {
+                core::arch::asm!("mov cr4, {}", in(reg) cleared, options(nomem, nostack));
+            }
+        }
+
         let efer = rdmsr(IA32_EFER);
         wrmsr(IA32_EFER, efer | 1 | (1 << 11));
         wrmsr(IA32_STAR, ((0x0010u64) << 48) | ((KERNEL_CS as u64) << 32));
@@ -385,7 +457,11 @@ pub struct InterruptFrame {
 }
 
 extern "x86-interrupt" fn ud_handler(frame: InterruptFrame) {
-    crate::kprintln!("[FAULT #UD] rip={:#x} cs={:#x}", frame.rip, frame.cs);
+    let dom_id = crate::proc::domain::active_domain_id();
+    if dom_id != 0 {
+        crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
+    }
+    crate::kprintln!("[FAULT #UD] domain={} rip={:#x} cs={:#x}", dom_id, frame.rip, frame.cs);
     halt_forever();
 }
 
@@ -401,8 +477,34 @@ unsafe fn remap_and_mask_pic() {
         outb(0xA1, 0x02); // ICW3: slave cascade identity
         outb(0x21, 0x01); // ICW4: 8086/88 mode
         outb(0xA1, 0x01);
-        outb(0x21, 0xFF); // Mask all master IRQs (IRQ0..7)
-        outb(0xA1, 0xFF); // Mask all slave IRQs (IRQ8..15)
+        outb(0x21, 0xF8); // Unmask IRQ0 (timer), IRQ1 (keyboard), IRQ2 (cascade); mask rest
+        outb(0xA1, 0xEF); // Unmask IRQ12 (slave line 4, pointer); mask rest
+    }
+}
+
+extern "x86-interrupt" fn irq0_timer_handler(_frame: InterruptFrame) {
+    TIMER_IRQ_TICKS.fetch_add(1, Ordering::Relaxed);
+    IRQ_PENDING_MASK.fetch_or(IRQ_BIT_TIMER, Ordering::Release);
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        crate::arch::serial::outb(0x20, 0x20);
+    }
+}
+
+extern "x86-interrupt" fn irq1_input_handler(_frame: InterruptFrame) {
+    IRQ_PENDING_MASK.fetch_or(IRQ_BIT_INPUT, Ordering::Release);
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        crate::arch::serial::outb(0x20, 0x20);
+    }
+}
+
+extern "x86-interrupt" fn irq12_input_handler(_frame: InterruptFrame) {
+    IRQ_PENDING_MASK.fetch_or(IRQ_BIT_INPUT, Ordering::Release);
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        crate::arch::serial::outb(0xA0, 0x20);
+        crate::arch::serial::outb(0x20, 0x20);
     }
 }
 
@@ -433,7 +535,17 @@ extern "x86-interrupt" fn df_handler(frame: InterruptFrame, err: u64) -> ! {
 }
 
 extern "x86-interrupt" fn gp_handler(frame: InterruptFrame, err: u64) {
-    crate::kprintln!("[FAULT #GP] err={:#x} rip={:#x} cs={:#x}", err, frame.rip, frame.cs);
+    let dom_id = crate::proc::domain::active_domain_id();
+    if dom_id != 0 {
+        crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
+    }
+    crate::kprintln!(
+        "[FAULT #GP] domain={} err={:#x} rip={:#x} cs={:#x}",
+        dom_id,
+        err,
+        frame.rip,
+        frame.cs
+    );
     halt_forever();
 }
 
@@ -445,6 +557,7 @@ extern "x86-interrupt" fn pf_handler(frame: InterruptFrame, err: u64) {
     }
     let dom_id = crate::proc::domain::active_domain_id();
     if dom_id != 0 {
+        crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
         crate::proc::shield_record_page_fault(dom_id);
         let (verdict, _) = crate::proc::shield_evaluate_and_adapt(dom_id, false);
         crate::kprintln!(

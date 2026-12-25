@@ -12,10 +12,15 @@ use crate::hw::pcie::{
 };
 use crate::mm::frame::{alloc_contiguous_frames, alloc_frame, free_frame, hhdm_offset};
 use crate::mm::paging::{
-    read_cr3, AddressSpace, FLAG_CACHE_DISABLE, FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER,
-    FLAG_WRITABLE,
+    read_cr3, write_combining_flags, AddressSpace, FLAG_BORROWED, FLAG_CACHE_DISABLE,
+    FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE,
 };
 use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
+use abanto_abi::gdi::{
+    GdiOp, GdiRequest, ADM_GDI_DATA_MAX, ADM_GDI_DATA_VA, ADM_GDI_REQ_VA,
+    ADM_GPU_BACKING_BASE_VA, ADM_GPU_BACKING_STRIDE, ADM_GPU_BAR4_VA, ADM_GPU_GOP_VA,
+    ADM_ID_ASUTRA_GPU,
+};
 use abanto_abi::input_ring::{AsutraInputEvent, AsutraInputRing};
 use abanto_abi::module_lifecycle::{
     derive_module_name_from_path, detect_package_kind, AbantoUri, AdmCatalogEntry,
@@ -38,9 +43,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 const ADM_DMA_PAGES: usize = 4; // 16 KiB DMA ring per `.adm` driver
 const ADM_XHCI_DMA_PAGES: usize = 12; // 48 KiB contiguous DMA rings for usb_xhci_hid.adm
+const ADM_GPU_DMA_PAGES: usize = 32; // 128 KiB DMA rings/staging for asutra_gpu.adm
 const ADM_STACK_PAGES: usize = 16; // 64 KiB NX Ring-3 stack (RS(512,480) safe headroom)
 const ADM_VFS_DATA_PAGES: usize = ADM_VFS_DATA_MAX / PAGE_SIZE_4K; // 8 pages = 32 KiB
 const ADM_NET_DATA_PAGES: usize = ADM_NET_DATA_MAX / PAGE_SIZE_4K; // 4 pages = 16 KiB
+const ADM_GDI_DATA_PAGES: usize = ADM_GDI_DATA_MAX / PAGE_SIZE_4K; // 8 pages = 32 KiB
 const AEP_HEAP_PAGES: usize = 8; // 32 KiB NX user-space heap per `.aep` app
 
 /// Ring-3 return trampoline machine code mapped at `ADM_RETURN_STUB_VA` / `AEP_RETURN_STUB_VA`:
@@ -173,6 +180,8 @@ static mut ACTIVE_USB_HID_SLOT: Option<usize> = None;
 static mut ACTIVE_USB_HID_POLL_RIP: u64 = 0;
 static mut ACTIVE_HYBRID_INPUT_SLOT: Option<usize> = None;
 static mut ACTIVE_HYBRID_INPUT_POLL_RIP: u64 = 0;
+static mut ACTIVE_GDI_SLOT: Option<usize> = None;
+static mut ACTIVE_GDI_DISPATCH_RIP: u64 = 0;
 
 static REGISTRY_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_DRIVER_HANDLE: AtomicU64 = AtomicU64::new(5000);
@@ -591,6 +600,31 @@ pub fn has_active_usb_hid_driver() -> bool {
     unsafe { ACTIVE_USB_HID_SLOT.is_some() && ACTIVE_USB_HID_POLL_RIP != 0 }
 }
 
+fn find_gpu_pci_device() -> Option<PciDeviceInfo> {
+    unsafe {
+        // Prefer QEMU VirtIO-GPU (0x1AF4:0x1050) first
+        for i in 0..PCI_CACHE_COUNT {
+            let dev = PCI_CACHE[i];
+            if dev.vendor_id == 0x1AF4 && dev.device_id == 0x1050 {
+                return Some(dev);
+            }
+        }
+        // Otherwise match any PCI Display Controller (class 0x03: Intel/AMD/NVIDIA/VGA)
+        for i in 0..PCI_CACHE_COUNT {
+            let dev = PCI_CACHE[i];
+            if dev.is_gpu_display() {
+                return Some(dev);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+pub fn has_active_gdi_driver() -> bool {
+    unsafe { ACTIVE_GDI_SLOT.is_some() && ACTIVE_GDI_DISPATCH_RIP != 0 }
+}
+
 #[inline]
 pub fn has_active_hybrid_input_driver() -> bool {
     unsafe { ACTIVE_HYBRID_INPUT_SLOT.is_some() && ACTIVE_HYBRID_INPUT_POLL_RIP != 0 }
@@ -851,6 +885,8 @@ fn prepare_adm_driver_sandbox(
 
     let dma_pages = if hdr.module_id == ADM_ID_USB_XHCI_HID {
         ADM_XHCI_DMA_PAGES
+    } else if hdr.module_id == ADM_ID_ASUTRA_GPU {
+        ADM_GPU_DMA_PAGES
     } else {
         ADM_DMA_PAGES
     };
@@ -881,6 +917,7 @@ fn prepare_adm_driver_sandbox(
     ctx.pci_vendor_id = hdr.pci_vendor_id;
     ctx.pci_device_id = hdr.pci_device_id;
     ctx.dma_phys = dma_phys;
+    ctx.dma_bytes = (dma_pages * PAGE_SIZE_4K) as u64;
 
     let ring_phys = crate::hw::xhci::input_ring_phys();
     if ring_phys != 0 {
@@ -901,6 +938,8 @@ fn prepare_adm_driver_sandbox(
         find_xhci_pci_device().or_else(|| find_matching_pci_device(hdr.pci_vendor_id, hdr.pci_device_id))
     } else if hdr.module_id == ADM_ID_HYBRID_INPUT {
         find_i2c_hid_pci_device().or_else(|| find_matching_pci_device(hdr.pci_vendor_id, hdr.pci_device_id))
+    } else if hdr.module_id == ADM_ID_ASUTRA_GPU {
+        find_gpu_pci_device().or_else(|| find_matching_pci_device(hdr.pci_vendor_id, hdr.pci_device_id))
     } else {
         find_matching_pci_device(hdr.pci_vendor_id, hdr.pci_device_id)
     };
@@ -912,6 +951,8 @@ fn prepare_adm_driver_sandbox(
         let irq_line = (irq_reg & 0xFF) as u8;
         ctx.pci_vendor_id = dev.vendor_id;
         ctx.pci_device_id = dev.device_id;
+        ctx.pci_revision = dev.revision_id;
+        ctx.pci_bar4 = dev.bar4;
         ctx.pci_bus = dev.bus;
         ctx.pci_device = dev.device;
         ctx.pci_function = dev.function;
@@ -1179,6 +1220,82 @@ fn prepare_adm_driver_sandbox(
                     cap_count += 1;
                 }
             }
+        }
+    }
+
+    if hdr.module_id == ADM_ID_ASUTRA_GPU {
+        // 1. Map PCI BAR4 (modern VirtIO-GPU capabilities live in BAR4 MMIO)
+        if let Some(dev) = matched_pci {
+            if !dev.bar4_is_io && dev.bar4 != 0 {
+                let bar4_base = dev.bar4 & !0xFFF;
+                for p in 0..8usize {
+                    let _ = space.map_4k(
+                        ADM_GPU_BAR4_VA + (p * PAGE_SIZE_4K) as u64,
+                        bar4_base + (p * PAGE_SIZE_4K) as u64,
+                        FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_CACHE_DISABLE | FLAG_NO_EXECUTE,
+                    );
+                }
+            }
+        }
+        // 2. Map UEFI GOP framebuffer into `ADM_GPU_GOP_VA` for AVX2/Scalar scanout fallback
+        if let Some((gop_phys, gop_w, gop_h, gop_pitch, gop_bpp)) = crate::hw::gpu::gop_fb_info() {
+            ctx.gop_fb_phys = gop_phys;
+            ctx.screen_width = gop_w;
+            ctx.screen_height = gop_h;
+            ctx.gop_fb_pitch = gop_pitch;
+            ctx.gop_bpp = gop_bpp as u8;
+            let total_gop_bytes = (gop_pitch as usize).saturating_mul(gop_h as usize);
+            let gop_pages = ((total_gop_bytes + PAGE_SIZE_4K - 1) / PAGE_SIZE_4K).min(2048);
+            for p in 0..gop_pages {
+                let _ = space.map_4k(
+                    ADM_GPU_GOP_VA + (p * PAGE_SIZE_4K) as u64,
+                    gop_phys + (p * PAGE_SIZE_4K) as u64,
+                    FLAG_PRESENT
+                        | FLAG_USER
+                        | FLAG_WRITABLE
+                        | write_combining_flags()
+                        | FLAG_NO_EXECUTE
+                        | FLAG_BORROWED,
+                );
+            }
+        }
+        // 3. Map zero-copy GDI request page + 32 KiB staging data window
+        let Some(req_phys) = alloc_frame() else {
+            space.free_user_address_space();
+            return Err("OOM mapping ADM GDI request page");
+        };
+        if space
+            .map_4k(
+                ADM_GDI_REQ_VA,
+                req_phys,
+                FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE,
+            )
+            .is_err()
+        {
+            free_frame(req_phys);
+            space.free_user_address_space();
+            return Err("map_4k failed on ADM GDI request page");
+        }
+        extra_pages += 1;
+
+        for p in 0..ADM_GDI_DATA_PAGES {
+            let Some(frame) = alloc_frame() else {
+                space.free_user_address_space();
+                return Err("OOM mapping ADM GDI data window");
+            };
+            if space
+                .map_4k(
+                    ADM_GDI_DATA_VA + (p * PAGE_SIZE_4K) as u64,
+                    frame,
+                    FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE,
+                )
+                .is_err()
+            {
+                free_frame(frame);
+                space.free_user_address_space();
+                return Err("map_4k failed on ADM GDI data window");
+            }
+            extra_pages += 1;
         }
     }
 
@@ -1674,6 +1791,19 @@ pub fn finish_install(slot_idx: usize, exit_code: i64) -> Result<u32, &'static s
                 );
             }
         }
+        if slot.module_id == ADM_ID_ASUTRA_GPU {
+            if let Some(gdi_fn) = ctx.gdi_dispatch {
+                ACTIVE_GDI_SLOT = Some(slot_idx);
+                ACTIVE_GDI_DISPATCH_RIP = gdi_fn as usize as u64;
+                crate::proc::gdi_mgr::clear_driver_mappings_flag();
+                crate::proc::gdi_mgr::on_gpu_driver_status_changed(true);
+                crate::kprintln!(
+                    "[GPU] Bound active asutra_gpu.adm GDI v1.0 driver slot #{} (gdi_dispatch={:#x})",
+                    slot.slot_id,
+                    ACTIVE_GDI_DISPATCH_RIP
+                );
+            }
+        }
         let id = slot.slot_id;
         let name = core::str::from_utf8(&slot.name[..(slot.name_len as usize).min(32)]).unwrap_or("adm");
         crate::kprintln!(
@@ -1688,6 +1818,155 @@ pub fn finish_install(slot_idx: usize, exit_code: i64) -> Result<u32, &'static s
         );
         REGISTRY_GENERATION.fetch_add(1, Ordering::AcqRel);
         Ok(id)
+    }
+}
+
+/// Ensures an active GDI buffer's physical frames are mapped inside `asutra_gpu.adm`'s CR3
+/// at `ADM_GPU_BACKING_BASE_VA + slot_idx * ADM_GPU_BACKING_STRIDE` for zero-copy blit/scanout.
+fn ensure_buffer_mapped_into_gpu_driver(slot_idx: usize, gpu_space: &AddressSpace) {
+    let Some(buf) = crate::proc::gdi_mgr::get_buffer_snapshot(slot_idx) else {
+        return;
+    };
+    if buf.mapped_in_gpu_drv || buf.phys_addr == 0 || buf.page_count == 0 {
+        return;
+    }
+    let va_base = ADM_GPU_BACKING_BASE_VA + (slot_idx as u64) * ADM_GPU_BACKING_STRIDE;
+    let max_pages = (ADM_GPU_BACKING_STRIDE as usize) / PAGE_SIZE_4K;
+    let pages = buf.page_count.min(max_pages);
+    for p in 0..pages {
+        let va = va_base + (p * PAGE_SIZE_4K) as u64;
+        let _ = gpu_space.map_4k(
+            va,
+            buf.phys_addr + (p * PAGE_SIZE_4K) as u64,
+            FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE | FLAG_BORROWED,
+        );
+    }
+    crate::proc::gdi_mgr::mark_buffer_mapped_in_gpu_drv(slot_idx, true);
+}
+
+/// Prepares an isolated Ring-3 call into `asutra_gpu.adm`'s `gdi_dispatch(ctx, req, data_ptr)`.
+pub fn prepare_gdi_dispatch(
+    op: GdiOp,
+    slot_hint: Option<usize>,
+    req: &GdiRequest,
+    caller_data: &[u8],
+) -> Result<PreparedSandbox, &'static str> {
+    let hhdm = hhdm_offset();
+    unsafe {
+        let Some(slot_idx) = ACTIVE_GDI_SLOT else {
+            return Err("No asutra_gpu.adm driver loaded");
+        };
+        let dispatch_rip = ACTIVE_GDI_DISPATCH_RIP;
+        if dispatch_rip == 0 {
+            return Err("Active GPU driver has no gdi_dispatch handler");
+        }
+        let slot = &ADM_REGISTRY[slot_idx];
+        if slot.state != ADM_STATE_ACTIVE || slot.pkg_kind != PKG_KIND_ADM {
+            return Err("Active asutra_gpu.adm slot is not running");
+        }
+
+        if let Some(buf_idx) = slot_hint {
+            if matches!(
+                op,
+                GdiOp::CreateBuffer
+                    | GdiOp::ImportBuffer
+                    | GdiOp::SubmitCommands
+                    | GdiOp::Present
+                    | GdiOp::SetCursor
+            ) {
+                ensure_buffer_mapped_into_gpu_driver(buf_idx, &slot.space);
+            }
+        }
+
+        let req_phys = slot
+            .space
+            .translate(ADM_GDI_REQ_VA)
+            .ok_or("Missing ADM_GDI_REQ_VA page")?;
+        let mut staged_req = *req;
+        staged_req.data_cap = (req.data_cap as usize).min(ADM_GDI_DATA_MAX) as u32;
+        staged_req.bytes_transferred = 0;
+        core::ptr::write_volatile((hhdm + req_phys) as *mut GdiRequest, staged_req);
+
+        let copy_len = caller_data.len().min(ADM_GDI_DATA_MAX);
+        if copy_len > 0 {
+            let mut written = 0usize;
+            while written < copy_len {
+                let page_idx = written / PAGE_SIZE_4K;
+                let page_off = written % PAGE_SIZE_4K;
+                let chunk = (PAGE_SIZE_4K - page_off).min(copy_len - written);
+                let data_phys = slot
+                    .space
+                    .translate(ADM_GDI_DATA_VA + (page_idx * PAGE_SIZE_4K) as u64)
+                    .ok_or("Missing ADM_GDI_DATA_VA page")?;
+                core::ptr::copy_nonoverlapping(
+                    caller_data.as_ptr().add(written),
+                    (hhdm + data_phys + page_off as u64) as *mut u8,
+                    chunk,
+                );
+                written += chunk;
+            }
+        }
+
+        let top_stack_phys = slot
+            .space
+            .translate(ADM_STACK_VA + ((ADM_STACK_PAGES - 1) * PAGE_SIZE_4K) as u64)
+            .ok_or("Missing .adm stack page")?;
+        let stack_top = ADM_STACK_VA + (ADM_STACK_PAGES * PAGE_SIZE_4K) as u64 - 8;
+        let ret_slot = (hhdm + top_stack_phys + PAGE_SIZE_4K as u64 - 8) as *mut u64;
+        core::ptr::write_volatile(ret_slot, ADM_RETURN_STUB_VA);
+
+        Ok(PreparedSandbox {
+            slot_idx,
+            pkg_kind: PKG_KIND_ADM,
+            needs_immediate_exec: true,
+            space: slot.space,
+            entry_rip: dispatch_rip,
+            stack_top,
+            context_vaddr: ADM_CONTEXT_VA,
+            caps: slot.caps,
+            cap_count: slot.cap_count,
+        })
+    }
+}
+
+/// Reads back the updated `GdiRequest` and output bytes after `asutra_gpu.adm` returns.
+pub fn finish_gdi_dispatch(
+    slot_idx: usize,
+    out_req: &mut GdiRequest,
+    out_data: &mut [u8],
+) -> Result<usize, &'static str> {
+    let hhdm = hhdm_offset();
+    unsafe {
+        let slot = &ADM_REGISTRY[slot_idx];
+        let req_phys = slot
+            .space
+            .translate(ADM_GDI_REQ_VA)
+            .ok_or("Missing ADM_GDI_REQ_VA page")?;
+        let mut res_req = core::ptr::read_volatile((hhdm + req_phys) as *const GdiRequest);
+        let avail = (res_req.bytes_transferred as usize)
+            .min(out_data.len())
+            .min(ADM_GDI_DATA_MAX);
+        if avail > 0 {
+            let mut copied = 0usize;
+            while copied < avail {
+                let page_idx = copied / PAGE_SIZE_4K;
+                let page_off = copied % PAGE_SIZE_4K;
+                let chunk = (PAGE_SIZE_4K - page_off).min(avail - copied);
+                let data_phys = slot
+                    .space
+                    .translate(ADM_GDI_DATA_VA + (page_idx * PAGE_SIZE_4K) as u64)
+                    .ok_or("Missing ADM_GDI_DATA_VA page")?;
+                core::ptr::copy_nonoverlapping(
+                    (hhdm + data_phys + page_off as u64) as *const u8,
+                    out_data.as_mut_ptr().add(copied),
+                    chunk,
+                );
+                copied += chunk;
+            }
+        }
+        res_req.bytes_transferred = avail as u32;
+        *out_req = res_req;
+        Ok(avail)
     }
 }
 
@@ -2100,6 +2379,13 @@ pub fn finish_unload(slot_idx: usize, remove_persisted: bool) {
             ACTIVE_HYBRID_INPUT_SLOT = None;
             ACTIVE_HYBRID_INPUT_POLL_RIP = 0;
             crate::kprintln!("[INPUT] Detached active hybrid_input.adm driver slot #{}", slot_idx + 1);
+        }
+        if ACTIVE_GDI_SLOT == Some(slot_idx) {
+            ACTIVE_GDI_SLOT = None;
+            ACTIVE_GDI_DISPATCH_RIP = 0;
+            crate::proc::gdi_mgr::clear_driver_mappings_flag();
+            crate::proc::gdi_mgr::on_gpu_driver_status_changed(false);
+            crate::kprintln!("[GPU] Detached active asutra_gpu.adm driver slot #{}", slot_idx + 1);
         }
         let name = core::str::from_utf8(&nbuf[..nlen]).unwrap_or("pkg");
         if kind == PKG_KIND_AEP {

@@ -27,6 +27,7 @@ static mut CLI_VFS_SCRATCH: [u8; MAX_VFS_IO_BYTES] = [0; MAX_VFS_IO_BYTES];
 static mut CLI_NET_SCRATCH: [u8; 4096] = [0; 4096];
 
 pub const ADM_ID_NETSTACK: u32 = 212;
+pub const ADM_ID_ASUTRA_GPU: u32 = 217;
 
 pub static mut CLI_MOD_CAP: u64 = 0;
 
@@ -34,6 +35,12 @@ pub fn set_cli_mod_cap(cap: u64) {
     unsafe {
         CLI_MOD_CAP = cap;
     }
+}
+
+/// Dynamically resolves a registered service by ASCII name (e.g. `"block.ata_ahci"`).
+#[allow(dead_code)]
+pub fn resolve_service_by_name(name: &[u8]) -> Option<abanto_sdk::ServiceEntry> {
+    crate::services::resolve_service(name)
 }
 
 /// Dynamically query live kernel AMIS/APM active driver table by target_adm_id (State == ACTIVE)
@@ -169,7 +176,7 @@ fn execute_command(
         write_str(
             console_cap,
             "Commands:\n\
-             \x20 help | status | mesh | netstat | ping <host> | curl <url> | restart | off | sleep\n\
+             \x20 help | status | services | mesh | netstat | ping <host> | curl <url> | restart | off | sleep\n\
              \x20 afs format <disk>              (format disk as AbantoFS v24, create abanto://)\n\
              \x20 afs verify <disk> | afs status (strict 0xAF240001 3x SB & 2426 CE check)\n\
              \x20 install <disk>                 (strict AFS-only OS installer gate)\n\
@@ -180,8 +187,13 @@ fn execute_command(
              \x20 apm install abanto://samples/netstack.adm | abanto://samples/chrome.aep\n\
              \x20 apm update abantofs usb0://abantofs_v25.adm\n\
              \x20 apm run abanto://apps/chrome.aep | apm remove <name> | apm purge <name> | apm list\n\
-             \x20 (aliases: adm / modctl; power: reboot / shutdown)\n",
+             \x20 (aliases: adm / modctl / svc; power: reboot / shutdown)\n",
         );
+        return false;
+    }
+
+    if cmd == b"services" || cmd == b"svc" {
+        crate::services::print_services(console_cap);
         return false;
     }
 
@@ -657,25 +669,54 @@ fn try_read_pkg_from_vfs(volume: &mut FsClient, path: &[u8], buf: &mut [u8]) -> 
     None
 }
 
+pub fn is_pkg_in_catalog(mc: u64, path: &[u8]) -> bool {
+    unsafe {
+        let cat = &mut *core::ptr::addr_of_mut!(CLI_CAT_SCRATCH);
+        if sys_module_catalog(mc, cat) >= 0 {
+            let cnt = (cat.count as usize).min(cat.entries.len());
+            for i in 0..cnt {
+                let c = &cat.entries[i];
+                let cp = c.path_bytes();
+                if cp == path || path_ends_with_file(cp, path) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn boot_autoload_power_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/acpi_power.adm";
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
-    let local_len = try_read_pkg_from_vfs(volume, b"abanto://samples/acpi_power.adm", scratch);
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        write_str(
+            console_cap,
+            "[APM-BOOT] acpi_power.adm not staged in VFS/catalog; skipping auto-load.\n",
+        );
+        return;
+    }
     let rc_pwr = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
-        let pwr_req = AdmLifecycleRequest::from_path(
-            b"acpi_power",
-            b"abanto://samples/acpi_power.adm",
-            local_bytes,
-        );
+        let pwr_req = AdmLifecycleRequest::from_path(b"acpi_power", path, local_bytes);
         sys_module_install(mod_cap, &pwr_req)
     };
     if rc_pwr >= 0 {
+        let _ = crate::services::register_service(
+            abanto_sdk::SVC_POWER_ACPI,
+            abanto_abi::module_lifecycle::ADM_ID_ACPI_POWER,
+            PKG_KIND_ADM,
+            abanto_abi::module_lifecycle::ADM_VERSION,
+            0,
+            0,
+        );
         write_str(
             console_cap,
             "[APM-BOOT] Hot-loaded abanto://samples/acpi_power.adm into slot #",
         );
         write_u64_dec(console_cap, rc_pwr as u64);
-        write_str(console_cap, "\n");
+        write_str(console_cap, " (svc=power.acpi)\n");
     } else {
         write_str(
             console_cap,
@@ -685,24 +726,36 @@ pub fn boot_autoload_power_driver(console_cap: u64, mod_cap: u64, volume: &mut F
 }
 
 pub fn boot_autoload_netstack_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/netstack.adm";
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
-    let local_len = try_read_pkg_from_vfs(volume, b"abanto://samples/netstack.adm", scratch);
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        write_str(
+            console_cap,
+            "[APM-BOOT] netstack.adm not staged in VFS/catalog; skipping auto-load.\n",
+        );
+        return;
+    }
     let rc_net = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
-        let net_req = AdmLifecycleRequest::from_path(
-            b"netstack",
-            b"abanto://samples/netstack.adm",
-            local_bytes,
-        );
+        let net_req = AdmLifecycleRequest::from_path(b"netstack", path, local_bytes);
         sys_module_install(mod_cap, &net_req)
     };
     if rc_net >= 0 {
+        let _ = crate::services::register_service(
+            abanto_sdk::SVC_NET_STACK,
+            ADM_ID_NETSTACK as u16,
+            PKG_KIND_ADM,
+            abanto_abi::module_lifecycle::ADM_VERSION,
+            0,
+            0,
+        );
         write_str(
             console_cap,
             "[APM-BOOT] Hot-loaded abanto://samples/netstack.adm into slot #",
         );
         write_u64_dec(console_cap, rc_net as u64);
-        write_str(console_cap, " (IPv4/IPv6 + BBR + TLS 1.3 + H2/H3)\n");
+        write_str(console_cap, " (svc=net.stack | IPv4/IPv6 + BBR + TLS 1.3 + H2/H3)\n");
     } else {
         write_str(
             console_cap,
@@ -712,15 +765,19 @@ pub fn boot_autoload_netstack_driver(console_cap: u64, mod_cap: u64, volume: &mu
 }
 
 pub fn boot_autoload_ps2_mouse_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/ps2_mouse.adm";
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
-    let local_len = try_read_pkg_from_vfs(volume, b"abanto://samples/ps2_mouse.adm", scratch);
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        write_str(
+            console_cap,
+            "[APM-BOOT] ps2_mouse.adm not staged in VFS/catalog; skipping auto-load.\n",
+        );
+        return;
+    }
     let rc_ps2 = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
-        let req = AdmLifecycleRequest::from_path(
-            b"ps2_mouse",
-            b"abanto://samples/ps2_mouse.adm",
-            local_bytes,
-        );
+        let req = AdmLifecycleRequest::from_path(b"ps2_mouse", path, local_bytes);
         sys_module_install(mod_cap, &req)
     };
     if rc_ps2 >= 0 {
@@ -739,15 +796,19 @@ pub fn boot_autoload_ps2_mouse_driver(console_cap: u64, mod_cap: u64, volume: &m
 }
 
 pub fn boot_autoload_usb_hid_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/usb_xhci_hid.adm";
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
-    let local_len = try_read_pkg_from_vfs(volume, b"abanto://samples/usb_xhci_hid.adm", scratch);
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        write_str(
+            console_cap,
+            "[APM-BOOT] usb_xhci_hid.adm not staged in VFS/catalog; skipping auto-load.\n",
+        );
+        return;
+    }
     let rc_hid = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
-        let req = AdmLifecycleRequest::from_path(
-            b"usb_xhci_hid",
-            b"abanto://samples/usb_xhci_hid.adm",
-            local_bytes,
-        );
+        let req = AdmLifecycleRequest::from_path(b"usb_xhci_hid", path, local_bytes);
         sys_module_install(mod_cap, &req)
     };
     if rc_hid >= 0 {
@@ -766,28 +827,128 @@ pub fn boot_autoload_usb_hid_driver(console_cap: u64, mod_cap: u64, volume: &mut
 }
 
 pub fn boot_autoload_hybrid_input_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/hybrid_input.adm";
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
-    let local_len = try_read_pkg_from_vfs(volume, b"abanto://samples/hybrid_input.adm", scratch);
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        write_str(
+            console_cap,
+            "[APM-BOOT] hybrid_input.adm not staged in VFS/catalog; skipping auto-load.\n",
+        );
+        return;
+    }
     let rc_hi = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
-        let req = AdmLifecycleRequest::from_path(
-            b"hybrid_input",
-            b"abanto://samples/hybrid_input.adm",
-            local_bytes,
-        );
+        let req = AdmLifecycleRequest::from_path(b"hybrid_input", path, local_bytes);
         sys_module_install(mod_cap, &req)
     };
     if rc_hi >= 0 {
+        let _ = crate::services::register_service(
+            abanto_sdk::SVC_INPUT_HYBRID,
+            abanto_abi::module_lifecycle::ADM_ID_HYBRID_INPUT,
+            PKG_KIND_ADM,
+            abanto_abi::module_lifecycle::ADM_VERSION,
+            0,
+            0,
+        );
         write_str(
             console_cap,
             "[APM-BOOT] Hot-loaded abanto://samples/hybrid_input.adm into slot #",
         );
         write_u64_dec(console_cap, rc_hi as u64);
-        write_str(console_cap, " (Unified I2C-HID + PS/2 + USB HID -> AsutraInputRing)\n");
+        write_str(console_cap, " (svc=input.hybrid | I2C-HID + PS/2 + USB HID)\n");
     } else {
         write_str(
             console_cap,
             "[APM-BOOT] hybrid_input.adm not auto-loaded (install via `apm install abanto://samples/hybrid_input.adm`)\n",
+        );
+    }
+}
+
+pub fn boot_autoload_gpu_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/asutra_gpu.adm";
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        write_str(
+            console_cap,
+            "[APM-BOOT] asutra_gpu.adm not staged in VFS/catalog; skipping auto-load.\n",
+        );
+        return;
+    }
+    let raw_hdr_id = local_len
+        .and_then(|n| abanto_sdk::read_package_header_id(&scratch[..n]))
+        .map(|(_, id)| id)
+        .unwrap_or(abanto_abi::gdi::ADM_ID_ASUTRA_GPU);
+    let rc_gpu = {
+        let local_bytes = local_len.map(|n| &scratch[..n]);
+        let req = AdmLifecycleRequest::from_path(b"asutra_gpu", path, local_bytes);
+        sys_module_install(mod_cap, &req)
+    };
+    if rc_gpu >= 0 {
+        let assigned_id = crate::services::register_module_service(
+            b"asutra_gpu",
+            raw_hdr_id,
+            PKG_KIND_ADM,
+            abanto_abi::module_lifecycle::ADM_VERSION,
+            0,
+        );
+        write_str(
+            console_cap,
+            "[APM-BOOT] Hot-loaded abanto://samples/asutra_gpu.adm into slot #",
+        );
+        write_u64_dec(console_cap, rc_gpu as u64);
+        write_str(console_cap, " (svc=gfx.gdi.v1, id=");
+        write_u64_dec(console_cap, assigned_id as u64);
+        write_str(console_cap, " | VirtIO-GPU / GOP)\n");
+    } else {
+        write_str(
+            console_cap,
+            "[APM-BOOT] asutra_gpu.adm not auto-loaded (install via `apm install abanto://samples/asutra_gpu.adm`)\n",
+        );
+    }
+}
+
+pub fn boot_autoload_disk_setup_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/disk_setup.adm";
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        write_str(
+            console_cap,
+            "[APM-BOOT] disk_setup.adm not staged in VFS/catalog; skipping auto-load.\n",
+        );
+        return;
+    }
+    let raw_hdr_id = local_len
+        .and_then(|n| abanto_sdk::read_package_header_id(&scratch[..n]))
+        .map(|(_, id)| id)
+        .unwrap_or(abanto_sdk::AUTO_ID);
+    let rc_ds = {
+        let local_bytes = local_len.map(|n| &scratch[..n]);
+        let req = AdmLifecycleRequest::from_path(b"disk_setup", path, local_bytes);
+        sys_module_install(mod_cap, &req)
+    };
+    if rc_ds >= 0 {
+        let assigned_id = crate::services::register_module_service(
+            b"disk_setup",
+            raw_hdr_id,
+            PKG_KIND_ADM,
+            abanto_abi::module_lifecycle::ADM_VERSION,
+            0,
+        );
+        write_str(
+            console_cap,
+            "[APM-BOOT] Hot-loaded abanto://samples/disk_setup.adm into slot #",
+        );
+        write_u64_dec(console_cap, rc_ds as u64);
+        write_str(console_cap, " (svc=disk.setup, id=");
+        write_u64_dec(console_cap, assigned_id as u64);
+        write_str(console_cap, ")\n");
+    } else {
+        write_str(
+            console_cap,
+            "[APM-BOOT] disk_setup.adm not auto-loaded (install via `apm install abanto://samples/disk_setup.adm`)\n",
         );
     }
 }
@@ -819,7 +980,12 @@ fn split_url_host_path(raw: &[u8]) -> (&[u8], &[u8], u16, bool) {
 }
 
 fn handle_netstat_cmd(console_cap: u64, net_sock_cap: Option<u64>, mod_cap: Option<u64>) -> bool {
-    let Some(info) = resolve_active_service(ADM_ID_NETSTACK, mod_cap) else {
+    let net_svc_id = crate::services::resolve_service(abanto_sdk::SVC_NET_STACK)
+        .map(|s| s.runtime_id as u32)
+        .unwrap_or(ADM_ID_NETSTACK);
+    let Some(info) = resolve_active_service(net_svc_id, mod_cap)
+        .or_else(|| resolve_active_service(ADM_ID_NETSTACK, mod_cap))
+    else {
         write_str(console_cap, "[NET] netstack.adm not loaded or inactive. Run 'apm install abanto://samples/netstack.adm'.\n");
         return false;
     };
@@ -1143,6 +1309,10 @@ fn handle_apm_command(
         } else {
             detect_kind_from_catalog(mc, path)
         };
+        let raw_hdr_id = local_len
+            .and_then(|n| abanto_sdk::read_package_header_id(&scratch[..n]))
+            .map(|(_, id)| id)
+            .unwrap_or(abanto_sdk::AUTO_ID);
         let res = {
             let local_bytes = local_len.map(|n| &scratch[..n]);
             let req = AdmLifecycleRequest::from_path(stem, path, local_bytes);
@@ -1155,6 +1325,13 @@ fn handle_apm_command(
             } else {
                 lookup_installed_kind(mc, stem)
             };
+            let assigned_id = crate::services::register_module_service(
+                stem,
+                raw_hdr_id,
+                final_kind,
+                abanto_abi::module_lifecycle::ADM_VERSION,
+                0,
+            );
             if final_kind == PKG_KIND_AEP {
                 let mut app_uri_buf = [0u8; 96];
                 if let Some(n) = local_len {
@@ -1175,6 +1352,11 @@ fn handle_apm_command(
                 let _ = sys_console_write(console_cap, stem);
                 write_str(console_cap, ".aep' into slot #");
                 write_u64_dec(console_cap, res as u64);
+                if raw_hdr_id == abanto_sdk::AUTO_ID {
+                    write_str(console_cap, " (auto-id=");
+                    write_u64_dec(console_cap, assigned_id as u64);
+                    write_str(console_cap, ")");
+                }
                 write_str(console_cap, "\n");
                 if let Some(dir_uri) = appdata_dir {
                     write_str(console_cap, "[APM] Created sandbox data folder '");
@@ -1186,6 +1368,11 @@ fn handle_apm_command(
                 let _ = sys_console_write(console_cap, stem);
                 write_str(console_cap, ".adm' into slot #");
                 write_u64_dec(console_cap, res as u64);
+                if raw_hdr_id == abanto_sdk::AUTO_ID {
+                    write_str(console_cap, " (auto-id=");
+                    write_u64_dec(console_cap, assigned_id as u64);
+                    write_str(console_cap, ")");
+                }
                 write_str(console_cap, "\n");
             }
             return true;

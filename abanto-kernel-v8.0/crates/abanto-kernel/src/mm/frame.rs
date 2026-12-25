@@ -267,6 +267,21 @@ pub fn free_frame(phys: u64) {
     lock_release();
 }
 
+/// Validates that `[phys, phys + byte_size)` falls cleanly within tracked usable RAM bounds
+/// above the reserved low 1 MiB region (used for AIMA zero-copy GDI buffer imports).
+pub fn is_valid_ram_range(phys: u64, byte_size: u64) -> bool {
+    if phys < 0x10_0000 || (phys & 0xFFF) != 0 || byte_size == 0 {
+        return false;
+    }
+    let Some(end) = phys.checked_add(byte_size) else {
+        return false;
+    };
+    let end_aligned = align_up_4k(end);
+    let end_frame = (end_aligned as usize) / PAGE_SIZE_4K;
+    let total = unsafe { GLOBAL_ALLOC.total_frames };
+    end_frame > (phys as usize) / PAGE_SIZE_4K && end_frame <= total
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;

@@ -1,113 +1,18 @@
-//! Windows 7 Aero Glass Dynamic Window Manager & Desktop State (`# ![no_std]`)
+//! Windows 7 Aero Glass Dynamic Window Manager & Desktop State (`#![no_std]`)
 //!
 //! Manages up to `MAX_WINDOWS` (128) simultaneous floating windows with true Z-order,
 //! multi-instance cascading, title-bar drag, Windows 7 Aero Snap (Left/Right/Maximize),
 //! border resizing, draggable desktop icons, Aero Glass taskbar, and Abanto Start Menu.
 
-use crate::vfs::LineFmt;
+use crate::core::LineFmt;
+use crate::layout::{osk_window_dims, Rect, TASKBAR_H, TITLE_H};
+use crate::widgets::osk_ref;
 
 pub const MAX_WINDOWS: usize = 128;
 pub const MAX_TERM_SLOTS: usize = 48;
 pub const MAX_EXP_SLOTS: usize = 48;
 pub const MAX_CHROME_SLOTS: usize = 8;
 pub const MAX_DESKTOP_ICONS: usize = 8;
-
-pub const TASKBAR_H: i32 = 42;
-pub const TITLE_H: i32 = 30;
-pub const MIN_WIN_W: i32 = 300;
-pub const MIN_WIN_H: i32 = 200;
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-impl Rect {
-    pub const ZERO: Self = Self {
-        x: 0,
-        y: 0,
-        w: 0,
-        h: 0,
-    };
-
-    #[inline]
-    pub fn contains(&self, px: i32, py: i32) -> bool {
-        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
-    }
-
-    #[inline]
-    pub fn title_bar(&self) -> Self {
-        Self {
-            x: self.x,
-            y: self.y,
-            w: self.w,
-            h: TITLE_H,
-        }
-    }
-
-    #[inline]
-    pub fn btn_close(&self) -> Self {
-        Self {
-            x: self.x + self.w - 34,
-            y: self.y + 5,
-            w: 28,
-            h: 20,
-        }
-    }
-
-    #[inline]
-    pub fn btn_max(&self) -> Self {
-        Self {
-            x: self.x + self.w - 62,
-            y: self.y + 5,
-            w: 24,
-            h: 20,
-        }
-    }
-
-    #[inline]
-    pub fn btn_min(&self) -> Self {
-        Self {
-            x: self.x + self.w - 90,
-            y: self.y + 5,
-            w: 24,
-            h: 20,
-        }
-    }
-
-    #[inline]
-    pub fn resize_corner(&self) -> Self {
-        Self {
-            x: self.x + self.w - 10,
-            y: self.y + self.h - 10,
-            w: 12,
-            h: 12,
-        }
-    }
-
-    #[inline]
-    pub fn resize_right(&self) -> Self {
-        Self {
-            x: self.x + self.w - 6,
-            y: self.y + TITLE_H,
-            w: 8,
-            h: (self.h - TITLE_H - 10).max(0),
-        }
-    }
-
-    #[inline]
-    pub fn resize_bottom(&self) -> Self {
-        Self {
-            x: self.x + 8,
-            y: self.y + self.h - 6,
-            w: (self.w - 18).max(0),
-            h: 8,
-        }
-    }
-}
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum WindowKind {
@@ -135,6 +40,184 @@ pub enum ResizeEdge {
     Right,
     Bottom,
     Corner,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum InteractionState {
+    Idle,
+    Hover,
+    WindowDragging,
+    PayloadDragging,
+}
+
+pub const MAX_GUI_DAMAGE: usize = 32;
+
+#[inline]
+fn gui_rects_overlap_or_touch(a: Rect, b: Rect) -> bool {
+    let ax1 = a.x.saturating_add(a.w);
+    let ay1 = a.y.saturating_add(a.h);
+    let bx1 = b.x.saturating_add(b.w);
+    let by1 = b.y.saturating_add(b.h);
+    a.x <= bx1 && ax1 >= b.x && a.y <= by1 && ay1 >= b.y
+}
+
+#[inline]
+fn gui_rect_union(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = a.x.saturating_add(a.w).max(b.x.saturating_add(b.w));
+    let y1 = a.y.saturating_add(a.h).max(b.y.saturating_add(b.h));
+    Rect {
+        x: x0,
+        y: y0,
+        w: x1.saturating_sub(x0).max(0),
+        h: y1.saturating_sub(y0).max(0),
+    }
+}
+
+/// Fixed-size `[Rect; 32]` damage tracker inside `asutra-gui.aui` (zero heap).
+#[derive(Copy, Clone)]
+pub struct GuiDamageTracker {
+    rects: [Rect; MAX_GUI_DAMAGE],
+    count: usize,
+    full_dirty: bool,
+}
+
+impl GuiDamageTracker {
+    pub const EMPTY: Self = Self {
+        rects: [Rect::ZERO; MAX_GUI_DAMAGE],
+        count: 0,
+        full_dirty: false,
+    };
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.count = 0;
+        self.full_dirty = false;
+    }
+
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.full_dirty || self.count > 0
+    }
+
+    #[inline]
+    pub fn is_full_dirty(&self) -> bool {
+        self.full_dirty
+    }
+
+    #[inline]
+    pub fn mark_full(&mut self) {
+        self.full_dirty = true;
+        self.count = 0;
+    }
+
+    pub fn mark_dirty(&mut self, rect: Rect) {
+        if self.full_dirty || rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        let mut merged = rect;
+        let mut i = 0usize;
+        while i < self.count {
+            if gui_rects_overlap_or_touch(self.rects[i], merged) {
+                merged = gui_rect_union(self.rects[i], merged);
+                self.count -= 1;
+                self.rects[i] = self.rects[self.count];
+            } else {
+                i += 1;
+            }
+        }
+        if self.count >= MAX_GUI_DAMAGE {
+            self.full_dirty = true;
+            self.count = 0;
+            return;
+        }
+        self.rects[self.count] = merged;
+        self.count += 1;
+    }
+
+    #[inline]
+    pub fn mark_pair_dirty(&mut self, old_rect: Rect, new_rect: Rect) {
+        self.mark_dirty(gui_rect_union(old_rect, new_rect));
+    }
+
+    pub fn snapshot_into(&self, out: &mut [Rect; MAX_GUI_DAMAGE]) -> (usize, bool) {
+        if self.full_dirty {
+            return (0, true);
+        }
+        let n = self.count;
+        for i in 0..n {
+            out[i] = self.rects[i];
+        }
+        (n, false)
+    }
+}
+
+/// Static, zero-heap, exact 128-byte cross-app drag-and-drop payload slot.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DragPayload {
+    pub active: u8,
+    pub kind: u8,
+    pub label_len: u8,
+    pub data_len: u8,
+    pub source_app_id: u32,
+    pub target_app_id: u32,
+    pub ghost_rect: Rect,
+    pub label_hash: u32,
+    pub data: [u8; 96],
+}
+
+const _: () = assert!(core::mem::size_of::<DragPayload>() == 128);
+
+impl DragPayload {
+    pub const EMPTY: Self = Self {
+        active: 0,
+        kind: 0,
+        label_len: 0,
+        data_len: 0,
+        source_app_id: 0,
+        target_app_id: 0,
+        ghost_rect: Rect::ZERO,
+        label_hash: 0,
+        data: [0; 96],
+    };
+
+    pub fn begin(&mut self, source_app_id: u32, kind: u8, ghost_rect: Rect, label: &[u8]) {
+        self.active = 1;
+        self.kind = kind;
+        self.source_app_id = source_app_id;
+        self.target_app_id = 0;
+        self.ghost_rect = ghost_rect;
+        let n = label.len().min(self.data.len());
+        self.data = [0; 96];
+        self.data[..n].copy_from_slice(&label[..n]);
+        self.label_len = n as u8;
+        self.data_len = n as u8;
+        let mut h: u32 = 0x811C_9DC5;
+        for &b in &label[..n] {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        self.label_hash = h;
+    }
+
+    #[inline]
+    pub fn update_ghost(&mut self, x: i32, y: i32, target_app_id: u32) {
+        self.ghost_rect.x = x;
+        self.ghost_rect.y = y;
+        self.target_app_id = target_app_id;
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        *self = Self::EMPTY;
+    }
+
+    #[inline]
+    pub fn label_bytes(&self) -> &[u8] {
+        &self.data[..self.label_len as usize]
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -516,9 +599,14 @@ pub struct WindowManager {
     pub icon_moved: bool,
     pub last_icon_click_idx: Option<usize>,
     pub last_icon_click_frame: u64,
+    pub last_icon_click_x: i32,
+    pub last_icon_click_y: i32,
     pub dragging_win: Option<usize>,
     pub win_drag_off_x: i32,
     pub win_drag_off_y: i32,
+    pub drag_locked_w: i32,
+    pub drag_locked_h: i32,
+    pub drag_union_dirty: Option<Rect>,
     pub snap_preview: SnapMode,
     pub resizing_win: Option<usize>,
     pub resize_edge: ResizeEdge,
@@ -527,8 +615,16 @@ pub struct WindowManager {
     pub resize_start_cy: i32,
     pub last_title_click_win: Option<usize>,
     pub last_title_click_frame: u64,
+    pub last_title_click_x: i32,
+    pub last_title_click_y: i32,
     pub start_menu_open: bool,
+    pub context_menu_open: bool,
+    pub context_menu_x: i32,
+    pub context_menu_y: i32,
     pub show_desktop_active: bool,
+    pub interaction_state: InteractionState,
+    pub drag_payload: DragPayload,
+    pub damage: GuiDamageTracker,
     pub tray_status: [u8; 72],
     pub tray_status_len: u8,
 }
@@ -906,9 +1002,14 @@ impl WindowManager {
             icon_moved: false,
             last_icon_click_idx: None,
             last_icon_click_frame: 0,
+            last_icon_click_x: 0,
+            last_icon_click_y: 0,
             dragging_win: None,
             win_drag_off_x: 0,
             win_drag_off_y: 0,
+            drag_locked_w: 0,
+            drag_locked_h: 0,
+            drag_union_dirty: None,
             snap_preview: SnapMode::None,
             resizing_win: None,
             resize_edge: ResizeEdge::None,
@@ -917,11 +1018,28 @@ impl WindowManager {
             resize_start_cy: 0,
             last_title_click_win: None,
             last_title_click_frame: 0,
+            last_title_click_x: 0,
+            last_title_click_y: 0,
             start_menu_open: false,
+            context_menu_open: false,
+            context_menu_x: 0,
+            context_menu_y: 0,
             show_desktop_active: false,
+            interaction_state: InteractionState::Idle,
+            drag_payload: DragPayload::EMPTY,
+            damage: GuiDamageTracker::EMPTY,
             tray_status: [0; 72],
             tray_status_len: 0,
         }
+    }
+
+    pub fn context_menu_rect(&self) -> Rect {
+        let wa = self.work_area();
+        let cw = 172;
+        let ch = 136;
+        let x = self.context_menu_x.clamp(4, (wa.w - cw - 4).max(4));
+        let y = self.context_menu_y.clamp(4, (wa.h - ch - 4).max(4));
+        Rect { x, y, w: cw, h: ch }
     }
 
     pub fn work_area(&self) -> Rect {
@@ -939,6 +1057,7 @@ impl WindowManager {
         self.tray_status_len = n as u8;
     }
 
+    #[allow(dead_code)]
     pub fn tray_status_bytes(&self) -> &[u8] {
         &self.tray_status[..self.tray_status_len as usize]
     }
@@ -962,7 +1081,6 @@ impl WindowManager {
             let is_top = win_ref(slot).always_on_top;
             let mut target = self.z_count - 1;
             if !is_top {
-                // Keep always-on-top windows (e.g. On-Screen Keyboard) floating above normal windows.
                 while target > 0 && win_ref(self.z_order[target]).always_on_top {
                     target -= 1;
                 }
@@ -995,7 +1113,12 @@ impl WindowManager {
         None
     }
 
-    pub fn spawn_window(&mut self, kind: WindowKind, initial_uri: Option<&[u8]>, app_name: Option<&[u8]>) -> Option<usize> {
+    pub fn spawn_window(
+        &mut self,
+        kind: WindowKind,
+        initial_uri: Option<&[u8]>,
+        app_name: Option<&[u8]>,
+    ) -> Option<usize> {
         let mut free_slot = None;
         unsafe {
             let pool = &*core::ptr::addr_of!(WINDOWS);
@@ -1017,7 +1140,7 @@ impl WindowManager {
             WindowKind::ApmCenter => ((wa.w - 140).clamp(580, 760), (wa.h - 90).clamp(360, 460)),
             WindowKind::Firefox => ((wa.w - 200).clamp(500, 660), (wa.h - 120).clamp(330, 410)),
             WindowKind::Chrome => ((wa.w - 130).clamp(560, 780), (wa.h - 76).clamp(360, 480)),
-            WindowKind::Keyboard => crate::osk::osk_window_dims(crate::osk::osk_ref().size),
+            WindowKind::Keyboard => osk_window_dims(osk_ref().size),
             WindowKind::VideoPlayer => (440, 300),
             WindowKind::ExternalAep => (420, 270),
         };
@@ -1058,7 +1181,7 @@ impl WindowManager {
                 w.set_status(b"Focused keyboard input | Commands: help, ls, afs, apm, restart, off, sleep");
                 if w.term_idx >= 0 {
                     let t = term_mut(w.term_idx as usize);
-                    t.push_line(b"ABANTO-KERNEL v8.0 Asutra Terminal (Ring-3 Interactive Shell)");
+                    t.push_line(b"ABANTO-KERNEL v8.1 Asutra Terminal (Ring-3 Interactive Shell)");
                     t.push_line(b"Type 'help' for AFS v24, APM, VFS & Power commands. Up-arrow = repeat.");
                 }
             }
@@ -1146,6 +1269,7 @@ impl WindowManager {
         }
         self.start_menu_open = false;
         self.show_desktop_active = false;
+        self.damage.mark_dirty(win_ref(slot).rect);
         Some(slot)
     }
 
@@ -1154,6 +1278,8 @@ impl WindowManager {
         if !w.active {
             return;
         }
+        let old_id = w.id;
+        let old_rect = w.rect;
         if w.term_idx >= 0 {
             free_term_slot(w.term_idx);
         }
@@ -1164,6 +1290,10 @@ impl WindowManager {
             free_chrome_slot(w.chrome_idx);
         }
         *w = Window::EMPTY;
+        unsafe {
+            (*::core::ptr::addr_of_mut!(crate::compositor::WINDOW_SURFACE_CACHE)).invalidate(old_id);
+        }
+        self.damage.mark_dirty(old_rect);
         if let Some(pos) = (0..self.z_count).find(|&i| self.z_order[i] == slot) {
             for j in pos..self.z_count - 1 {
                 self.z_order[j] = self.z_order[j + 1];
@@ -1172,6 +1302,9 @@ impl WindowManager {
         }
         if self.dragging_win == Some(slot) {
             self.dragging_win = None;
+            self.drag_locked_w = 0;
+            self.drag_locked_h = 0;
+            self.drag_union_dirty = None;
             self.snap_preview = SnapMode::None;
         }
         if self.resizing_win == Some(slot) {
@@ -1183,6 +1316,7 @@ impl WindowManager {
     pub fn toggle_maximize(&mut self, slot: usize) {
         let wa = self.work_area();
         let w = win_mut(slot);
+        let old_rect = w.rect;
         if w.maximized || w.snap != SnapMode::None {
             w.rect = w.saved_rect;
             w.maximized = false;
@@ -1193,12 +1327,15 @@ impl WindowManager {
             w.maximized = true;
             w.snap = SnapMode::Top;
         }
+        let new_rect = w.rect;
+        self.damage.mark_pair_dirty(old_rect, new_rect);
     }
 
     pub fn apply_snap(&mut self, slot: usize, mode: SnapMode) {
         let wa = self.work_area();
         let half_w = wa.w / 2;
         let w = win_mut(slot);
+        let old_rect = w.rect;
         if !w.maximized && w.snap == SnapMode::None {
             w.saved_rect = w.rect;
         }
@@ -1230,6 +1367,8 @@ impl WindowManager {
             }
             SnapMode::None => {}
         }
+        let new_rect = w.rect;
+        self.damage.mark_pair_dirty(old_rect, new_rect);
     }
 
     pub fn toggle_show_desktop(&mut self) {

@@ -25,6 +25,7 @@ impl CapabilityRights {
     pub const FS_VFS_OP: Self = Self(1 << 16);
     pub const POWER_CONTROL: Self = Self(1 << 17);
     pub const NET_SOCKET: Self = Self(1 << 18);
+    pub const GDI_DISPATCH: Self = Self(1 << 19);
 
     #[inline(always)]
     pub const fn contains(self, required: Self) -> bool {
@@ -56,6 +57,7 @@ pub enum CapabilityKind {
     FsVfsEndpoint = 13,
     PowerControl = 14,
     NetSocketEndpoint = 15,
+    GdiDevice = 16,
 }
 
 #[repr(C)]

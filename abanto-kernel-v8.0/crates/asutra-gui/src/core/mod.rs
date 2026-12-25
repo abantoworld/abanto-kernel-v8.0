@@ -1,6 +1,5 @@
-//! Thin `#![no_std]` VFS Client, Text Formatter, and HID/PS2 Key Decoder for `asutra-gui.aui`.
+//! Core Utilities, VFS Client, Text Formatter & Parsers for `asutra-gui.aui` (`#![no_std]`)
 
-use abanto_abi::input_ring::{AsutraInputEvent, InputEventKind};
 use abanto_abi::module_lifecycle::{
     AbantoUri, VfsOpKind, VfsOpRequest, ADM_VFS_DATA_MAX, URI_ABANTO_ROOT, URI_SCHEME_ABANTO,
 };
@@ -29,7 +28,6 @@ impl LineFmt {
         &self.buf[..self.len]
     }
 
-    /// Returns slice guaranteed to contain only ASCII `0x20..=0x7E` and fit inline `draw_text` (<= 92 bytes).
     pub fn as_draw_bytes(&self, max_chars: usize) -> &[u8] {
         let cap = self.len.min(max_chars).min(92);
         &self.buf[..cap]
@@ -104,74 +102,96 @@ impl LineFmt {
     }
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub enum KeyAction {
-    None,
-    Char(u8),
-    Enter,
-    Backspace,
-    Tab,
-    Escape,
-    Up,
-    Down,
-    Left,
-    Right,
-    PageUp,
-    PageDown,
+pub fn strip_ver_suffix(name: &[u8]) -> &[u8] {
+    if name.len() > 3 && (&name[name.len() - 3..] == b"_v2" || &name[name.len() - 3..] == b"_v1") {
+        &name[..name.len() - 3]
+    } else {
+        name
+    }
 }
 
-/// Decodes `AsutraInputEvent` (`KeyPress`) from either PS/2, COM1, or USB xHCI HID.
-/// Fills in punctuation that kernel `hid_usage_to_ascii` left as `ascii=0` (e.g. `-`, `=`, `/`, `.`, `:`, `;`).
-pub fn decode_key_event(ev: &AsutraInputEvent) -> KeyAction {
-    if ev.kind != InputEventKind::KeyPress as u16 {
-        return KeyAction::None;
+pub fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+            s = &s[1..];
+        } else {
+            break;
+        }
     }
-
-    // Handle USB HID non-ASCII control/navigation usages first when hid_usage is USB page 0x07
-    match ev.hid_usage {
-        0x52 => return KeyAction::Up,
-        0x51 => return KeyAction::Down,
-        0x50 => return KeyAction::Left,
-        0x4F => return KeyAction::Right,
-        0x4B => return KeyAction::PageUp,
-        0x4E => return KeyAction::PageDown,
-        _ => {}
+    while let Some(&b) = s.last() {
+        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
     }
+    s
+}
 
-    match ev.ascii {
-        b'\n' | b'\r' => return KeyAction::Enter,
-        0x08 | 0x7F => return KeyAction::Backspace,
-        b'\t' => return KeyAction::Tab,
-        0x1B => return KeyAction::Escape,
-        b if (0x20..=0x7E).contains(&b) => return KeyAction::Char(b),
-        _ => {}
-    }
-
-    // USB HID fallback for symbol keys (`xhci.rs` sets hid_usage cleanly for Boot Keyboard)
-    let shift = (ev.modifiers & 0x22) != 0;
-    let ch = match ev.hid_usage {
-        0x2D => if shift { b'_' } else { b'-' },
-        0x2E => if shift { b'+' } else { b'=' },
-        0x2F => if shift { b'{' } else { b'[' },
-        0x30 => if shift { b'}' } else { b']' },
-        0x31 => if shift { b'|' } else { b'\\' },
-        0x33 => if shift { b':' } else { b';' },
-        0x34 => if shift { b'"' } else { b'\'' },
-        0x35 => if shift { b'~' } else { b'`' },
-        0x36 => if shift { b'<' } else { b',' },
-        0x37 => if shift { b'>' } else { b'.' },
-        0x38 => if shift { b'?' } else { b'/' },
-        0x28 => return KeyAction::Enter,
-        0x29 => return KeyAction::Escape,
-        0x2A => return KeyAction::Backspace,
-        0x2B => return KeyAction::Tab,
-        _ => 0,
-    };
-    if ch != 0 {
-        KeyAction::Char(ch)
+pub fn split_two_tokens(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let s = trim_ascii(s);
+    let pos = s.iter().position(|&b| b == b' ' || b == b'\t')?;
+    let a = trim_ascii(&s[..pos]);
+    let b = trim_ascii(&s[pos + 1..]);
+    if a.is_empty() || b.is_empty() {
+        None
     } else {
-        KeyAction::None
+        Some((a, b))
     }
+}
+
+pub fn parse_u64_ascii(s: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for &b in s {
+        if b.is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+pub fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    for i in 0..=(hay.len() - needle.len()) {
+        if ascii_eq_ignore_case(&hay[i..i + needle.len()], needle) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn parse_hex_color(s: &[u8]) -> Option<u32> {
+    let s = trim_ascii(s);
+    if !s.starts_with(b"#") || s.len() < 7 {
+        return None;
+    }
+    let mut v = 0u32;
+    for &b in &s[1..7] {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        v = (v << 4) | d;
+    }
+    Some(0xFF00_0000 | v)
 }
 
 pub struct GuiVfsClient {

@@ -7,6 +7,7 @@
 //! - Shared `AdmLifecycleRequest`, `AdmModuleListResponse`, `AdmCatalogResponse`, and `sys_package_run`.
 
 use crate::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
+use crate::gdi::GdiRequest;
 use crate::input_ring::AsutraInputEvent;
 use crate::module_format::fnv1a_64;
 use crate::net_socket::{NetDispatchFn, RegisterNetDriverFn};
@@ -414,6 +415,16 @@ pub type InputPollFn = extern "C" fn() -> usize;
 /// Kernel hook invoked by input `.adm` drivers to register their poll callback.
 pub type RegisterInputDriverFn = extern "C" fn(poll_fn: InputPollFn) -> i32;
 
+/// GDI dispatch entry point registered by `asutra_gpu.adm` during `module_init`.
+pub type GdiDispatchFn = extern "C" fn(
+    ctx: *mut DriverContext,
+    req: *mut GdiRequest,
+    data_ptr: *mut u8,
+) -> i64;
+
+/// Kernel hook invoked by `asutra_gpu.adm` to register its GDI v1.0 dispatch handler.
+pub type RegisterGdiDriverFn = extern "C" fn(dispatch_fn: GdiDispatchFn) -> i32;
+
 /// Sector I/O callback table attached to `DriverContext` for filesystem `.adm` drivers
 /// (`read_sector`, `write_sector`, `flush_epoch`). Operates on volume-relative LBAs mapped
 /// onto `part_base_lba + lba` via the bound NVMe / VirtIO-Blk device.
@@ -755,6 +766,15 @@ pub struct DriverContext {
     pub push_input_event: Option<PushInputEventFn>,
     pub register_input_driver: Option<RegisterInputDriverFn>,
     pub input_poll_fn: Option<InputPollFn>,
+    pub pci_bar4: u64,
+    pub pci_revision: u8,
+    pub gop_bpp: u8,
+    pub _gpu_pad: u16,
+    pub gop_fb_pitch: u32,
+    pub gop_fb_phys: u64,
+    pub dma_bytes: u64,
+    pub gdi_dispatch: Option<GdiDispatchFn>,
+    pub register_gdi_driver: Option<RegisterGdiDriverFn>,
 }
 
 impl DriverContext {
@@ -799,6 +819,15 @@ impl DriverContext {
         push_input_event: None,
         register_input_driver: None,
         input_poll_fn: None,
+        pci_bar4: 0,
+        pci_revision: 0,
+        gop_bpp: 32,
+        _gpu_pad: 0,
+        gop_fb_pitch: 0,
+        gop_fb_phys: 0,
+        dma_bytes: 0,
+        gdi_dispatch: None,
+        register_gdi_driver: None,
     };
 
     /// Registers a storage block device's sector read and write callbacks with the kernel.
@@ -878,6 +907,23 @@ impl DriverContext {
         } else {
             -1
         }
+    }
+
+    /// Registers an independent Ring-3 GDI v1.0 graphics driver (`asutra_gpu.adm`).
+    #[inline]
+    pub fn register_gdi_driver(&mut self, dispatch_fn: GdiDispatchFn) -> i32 {
+        self.gdi_dispatch = Some(dispatch_fn);
+        if let Some(cb) = self.register_gdi_driver {
+            cb(dispatch_fn)
+        } else {
+            0
+        }
+    }
+
+    /// Unregisters the active GDI graphics driver during `module_unload`.
+    #[inline]
+    pub fn unregister_gdi_driver(&mut self) {
+        self.gdi_dispatch = None;
     }
 }
 

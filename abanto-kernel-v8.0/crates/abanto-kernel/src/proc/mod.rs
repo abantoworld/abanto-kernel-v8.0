@@ -4,6 +4,7 @@ pub mod pqc_seal;
 pub mod abanto_bin;
 pub mod adm_mgr;
 pub mod domain;
+pub mod gdi_mgr;
 
 use ai_shield::{AiBehavioralShield, BehavioralVerdict, DomainBehaviorProfile};
 use hw_enclave::{HardwareEnclaveContext, HardwareSecurityEnclaveManager, TeeHardwareCaps};

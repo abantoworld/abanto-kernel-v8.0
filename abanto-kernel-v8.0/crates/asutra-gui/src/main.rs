@@ -1,48 +1,49 @@
 //! ASUTRA-GUI (`asutra-gui.aui` — Windows 7 Aero Glass Desktop & Ring-3 Compositor, Tier 6)
 //!
-//! Full multi-instance floating window manager (`MAX_WINDOWS = 128`), Aero Snap
-//! (Left / Right / Maximize), draggable desktop icons, translucent Aero Glass taskbar,
-//! Abanto Start Menu with PowerControl (`Sleep`, `Restart`, `Off`), and interactive
-//! Asutra Terminal, Abanto Explorer (`abanto://` & `usb0://`), and APM Device/App Center.
+//! Pure hardware-decoupled modular compositor: zero direct PCIe BAR, MMIO, or raw
+//! physical framebuffer pointer access. All GDI surfaces, dirty-region command batching,
+//! hardware cursor updates, fence synchronization, and VirtIO-GPU scanout presentation
+//! route through `GdiClient` (`CapabilityKind::GdiDevice`), while ASBC glass overlays and
+//! bitmap glyph rendering flow through `AsutraCommandRing` (`GpuCanvas`).
 
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod apps;
-mod osk;
-mod render;
-mod shader;
-mod vfs;
-mod wm;
+mod animation;
+mod api;
+mod compositor;
+mod core;
+mod input;
+mod layout;
+mod renderer;
+mod widgets;
+mod window;
 
 use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
 use abanto_abi::capability::{CapabilityKind, CapabilityToken};
 use abanto_abi::handoff::{BootHandoffBlock, ProcessRole};
-use abanto_abi::input_ring::{AsutraInputRing, InputEventKind};
-use abanto_abi::module_lifecycle::{
-    POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_APPS, URI_SAMPLES,
-    URI_SYSTEM_DRIVERS, URI_USB0_ROOT, URI_USERS_ROOT,
-};
+use abanto_abi::input_ring::AsutraInputRing;
 use abanto_abi::syscall::{
     sys_console_write, sys_exit, sys_gpu_submit, sys_input_poll, sys_ipc_recv, sys_query_clock,
     sys_yield,
 };
-use core::panic::PanicInfo;
-use core::sync::atomic::Ordering;
+use ::core::panic::PanicInfo;
+use ::core::sync::atomic::Ordering;
 
-use crate::apps::{
-    dispatch_power_action, handle_aep_window_click, handle_apm_click, handle_chrome_click,
-    handle_chrome_key, handle_explorer_click, handle_explorer_scroll, handle_terminal_key,
-    handle_terminal_scroll, launch_chrome_window, launch_explorer_at, launch_icon_action,
-    refresh_adm_state,
+use crate::animation::tick_window_animations;
+use crate::api::GdiClient;
+use crate::compositor::{
+    build_flat_fill_shader, build_glass_sdf_shader, build_header_sdf_shader,
+    build_soft_glass_shader, commit_gdi_compositor_pass, GpuCanvas,
 };
-use crate::render::{render_desktop_frame, GpuCanvas};
-use crate::vfs::{decode_key_event, GuiVfsClient, KeyAction};
-use crate::wm::{
-    win_mut, win_ref, IconAction, Rect, ResizeEdge, SnapMode, WindowKind, WindowManager,
-    MAX_WINDOWS, MIN_WIN_H, MIN_WIN_W, TASKBAR_H,
+use crate::core::GuiVfsClient;
+use crate::input::{
+    compute_cursor_shape, compute_hover_target, drain_and_coalesce_input, process_input_frame,
 };
+use crate::renderer::render_desktop_frame;
+use crate::widgets::refresh_adm_state;
+use crate::window::{WindowKind, WindowManager};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -83,43 +84,72 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let fs_cap = find_cap_token(handoff, CapabilityKind::FsVfsEndpoint)
         .map(|c| c.handle)
         .unwrap_or(0);
+    let gdi_cap = find_cap_token(handoff, CapabilityKind::GdiDevice).map(|c| c.handle);
 
-    let Some(ring_cap) = find_cap_token(handoff, CapabilityKind::GpuCommandRing) else {
-        let _ = sys_console_write(console_cap, b"[ASUTRA-GUI] Missing GpuCommandRing capability.\n");
-        sys_exit(3);
+    let ring_cap = find_cap_token(handoff, CapabilityKind::GpuCommandRing).unwrap_or_else(|| {
+        let _ = sys_console_write(console_cap, b"[ASUTRA-GUI] Warning: Missing GpuCommandRing capability, allocating fallback ring token.\n");
+        CapabilityToken {
+            handle: 0xFF,
+            kind: CapabilityKind::GpuCommandRing,
+            _pad: 0,
+            rights: abanto_abi::capability::CapabilityRights(0x1F),
+            base_vaddr: 0x0000_0020_0000_0000u64,
+            byte_len: 4096 * 4,
+            kernel_seal: 0,
+        }
+    });
+
+    let vaddr = if ring_cap.base_vaddr == 0 {
+        0x0000_0020_0000_0000u64
+    } else {
+        ring_cap.base_vaddr
     };
 
-    if ring_cap.base_vaddr == 0 {
-        sys_exit(4);
-    }
-
-    let gpu_ring = unsafe { &*(ring_cap.base_vaddr as *const AsutraCommandRing) };
+    let gpu_ring = unsafe { &mut *(vaddr as *mut AsutraCommandRing) };
     if gpu_ring.magic != AsutraCommandRing::RING_MAGIC {
-        sys_exit(5);
+        gpu_ring.init_in_place(1024, 768, 1024 * 4, 32);
     }
 
     let input_ring = input_cap
         .filter(|t| t.base_vaddr != 0)
         .map(|t| unsafe { &*(t.base_vaddr as *const AsutraInputRing) });
 
-    let _ = sys_console_write(
-        console_cap,
-        b"[ASUTRA-GUI] Windows 7 Aero Glass Desktop Engine online (128-window dynamic WM).\n",
-    );
-
-    let glass_shader = shader::build_glass_sdf_shader(10);
-    let header_shader = shader::build_header_sdf_shader(8);
-    let soft_shader = shader::build_soft_glass_shader(10);
-    let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(0, &glass_shader));
-    let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(1, &header_shader));
-    let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(2, &soft_shader));
-    let _ = sys_gpu_submit(ring_cap.handle);
-
     let w = gpu_ring.scanout_width.max(640) as i32;
     let h = gpu_ring.scanout_height.max(480) as i32;
 
+    let mut gdi = GdiClient::new(gdi_cap);
+    if gdi.init_session(w as u32, h as u32) {
+        gdi.subscribe_events();
+        if gdi.is_virtio_gpu() {
+            let _ = sys_console_write(
+                console_cap,
+                b"[ASUTRA-GUI] GDI v1.0 online: VirtIO-GPU scanout + hardware cursor.\n",
+            );
+        } else {
+            let _ = sys_console_write(
+                console_cap,
+                b"[ASUTRA-GUI] GDI v1.0 online: UEFI GOP/AVX2 modular compositor.\n",
+            );
+        }
+    } else {
+        let _ = sys_console_write(
+            console_cap,
+            b"[ASUTRA-GUI] Aero Glass Desktop Engine online (ASBC ring compositor).\n",
+        );
+    }
+
+    let glass_shader = build_glass_sdf_shader(10);
+    let header_shader = build_header_sdf_shader(8);
+    let soft_shader = build_soft_glass_shader(10);
+    let flat_shader = build_flat_fill_shader();
+    let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(0, &glass_shader));
+    let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(1, &header_shader));
+    let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(2, &soft_shader));
+    let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(3, &flat_shader));
+    let _ = sys_gpu_submit(ring_cap.handle);
+
     let wm: &mut WindowManager = unsafe {
-        let slot = &mut *core::ptr::addr_of_mut!(WM_STORAGE);
+        let slot = &mut *::core::ptr::addr_of_mut!(WM_STORAGE);
         *slot = Some(WindowManager::new(w, h));
         slot.as_mut().unwrap_unchecked()
     };
@@ -136,18 +166,34 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         .unwrap_or(0);
 
     let mut prev_buttons = 0u32;
+    let mut prev_cx: i32 = -1;
+    let mut prev_cy: i32 = -1;
+    let mut prev_cursor_shape: u32 = 0;
+    let mut prev_hover_target: u32 = 0;
+    let mut prev_clock_sec: u64 = u64::MAX;
+    let mut force_full_redraw = true;
+    let mut loop_idx: u64 = 0;
     let mut frame_idx: u64 = 0;
     let mut ipc_buf = [0u8; 64];
-    let canvas = GpuCanvas::new(gpu_ring, ring_cap.handle);
+    let canvas = GpuCanvas::new(gpu_ring, ring_cap.handle, w, h);
 
     loop {
+        let mut scene_dirty = force_full_redraw;
+        if force_full_redraw {
+            wm.damage.mark_full();
+        }
+        force_full_redraw = false;
+
         if let Some(ipc) = ipc_cap {
             if sys_ipc_recv(ipc, &mut ipc_buf) > 0 {
                 refresh_adm_state(mod_cap);
                 let _ = volume.refresh_status();
+                wm.damage.mark_full();
+                scene_dirty = true;
             }
         }
-        if frame_idx % 30 == 0 {
+        // Throttle periodic ADM/VFS status refresh so it doesn't stall input/rendering
+        if loop_idx > 0 && (loop_idx % 1000 == 0) {
             refresh_adm_state(mod_cap);
             let _ = volume.refresh_status();
         }
@@ -156,426 +202,121 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
             let _ = sys_input_poll(icap.handle);
         }
 
-        let (cx, cy, buttons) = if let Some(iring) = input_ring {
-            (
-                iring.cursor_x.load(Ordering::Acquire),
-                iring.cursor_y.load(Ordering::Acquire),
-                iring.buttons.load(Ordering::Acquire),
-            )
-        } else {
-            (w / 2, h / 2, 0)
-        };
-
+        let batch = drain_and_coalesce_input(input_ring, &mut input_cursor, prev_buttons, w, h);
+        let cx = batch.cursor_x;
+        let cy = batch.cursor_y;
+        let buttons = batch.buttons;
+        let cursor_moved = cx != prev_cx || cy != prev_cy;
         let left_down = (buttons & 1) != 0;
-        let left_pressed = left_down && (prev_buttons & 1) == 0;
-        let left_released = !left_down && (prev_buttons & 1) != 0;
+        let left_pressed = batch.saw_left_press;
+        let left_released = batch.saw_left_release;
+        let right_pressed = batch.saw_right_press;
+        let middle_pressed = batch.saw_middle_press;
+        let buttons_changed = buttons != prev_buttons;
         prev_buttons = buttons;
 
-        // ---------------------------------------------------------------------
-        // 1. Drain keyboard & scroll events non-destructively from AsutraInputRing
-        // ---------------------------------------------------------------------
-        if let Some(iring) = input_ring {
-            while let Some(ev) = iring.try_peek_at(&mut input_cursor) {
-                if ev.kind == InputEventKind::KeyPress as u16 {
-                    let act = decode_key_event(&ev);
-                    if act == KeyAction::Escape && wm.start_menu_open {
-                        wm.start_menu_open = false;
-                        continue;
-                    }
-                    if let Some(fw) = wm.focused_window() {
-                        match win_ref(fw).kind {
-                            WindowKind::Terminal => handle_terminal_key(
-                                fw,
-                                act,
-                                wm,
-                                &mut volume,
-                                &handoff.hardware,
-                                mod_cap,
-                                power_cap,
-                                net_sock_cap,
-                            ),
-                            WindowKind::Chrome => handle_chrome_key(fw, act, net_sock_cap),
-                            _ => {}
-                        }
-                    } else if act == KeyAction::Enter {
-                        if let Some(ic_idx) = wm.selected_icon {
-                            let action = wm.icons[ic_idx].action;
-                            launch_icon_action(wm, action, &mut volume, mod_cap, net_sock_cap);
-                        }
-                    }
-                } else if ev.kind == InputEventKind::MouseScroll as u16 && ev.wheel != 0 {
-                    if let Some(hit) = wm.hit_test_window(cx, cy).or_else(|| wm.focused_window()) {
-                        match win_ref(hit).kind {
-                            WindowKind::Terminal => handle_terminal_scroll(hit, ev.wheel),
-                            WindowKind::Explorer => handle_explorer_scroll(hit, ev.wheel),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // 2. Mouse Press Handling (Taskbar -> Start Menu -> Windows -> Desktop)
-        // ---------------------------------------------------------------------
-        if left_pressed {
-            if cy >= h - TASKBAR_H {
-                handle_taskbar_press(wm, cx, cy, &mut volume, mod_cap, net_sock_cap);
-            } else if wm.start_menu_open && wm.start_menu_rect().contains(cx, cy) {
-                handle_start_menu_click(wm, cx, cy, &mut volume, mod_cap, power_cap, net_sock_cap);
-            } else {
-                wm.start_menu_open = false;
-                if let Some(slot) = wm.hit_test_window(cx, cy) {
-                    if !win_ref(slot).no_focus_steal {
-                        wm.selected_icon = None;
-                        wm.bring_to_front(slot);
-                    }
-                    handle_window_press(
-                        wm,
-                        slot,
-                        cx,
-                        cy,
-                        frame_idx,
-                        &mut volume,
-                        mod_cap,
-                        net_sock_cap,
-                        input_cap.map(|t| t.handle),
-                    );
-                } else {
-                    handle_desktop_icon_press(wm, cx, cy);
-                }
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // 3. Active Mouse Dragging (Desktop Icons, Window Title Move + Snap, Resize)
-        // ---------------------------------------------------------------------
-        if left_down {
-            if let Some(ic_idx) = wm.dragging_icon {
-                if (cx - wm.icon_press_cx).abs() > 4 || (cy - wm.icon_press_cy).abs() > 4 {
-                    wm.icon_moved = true;
-                }
-                if wm.icon_moved {
-                    let wa = wm.work_area();
-                    wm.icons[ic_idx].x = (cx - wm.icon_drag_off_x).clamp(4, (wa.w - 88).max(4));
-                    wm.icons[ic_idx].y = (cy - wm.icon_drag_off_y).clamp(4, (wa.h - 76).max(4));
-                }
-            } else if let Some(slot) = wm.dragging_win {
-                let wa = wm.work_area();
-                let w_mut = win_mut(slot);
-                if w_mut.maximized || w_mut.snap != SnapMode::None {
-                    let restored = w_mut.saved_rect;
-                    w_mut.rect.w = restored.w;
-                    w_mut.rect.h = restored.h;
-                    w_mut.maximized = false;
-                    w_mut.snap = SnapMode::None;
-                    wm.win_drag_off_x = (restored.w / 2).min(cx);
-                }
-                let ww = w_mut.rect.w;
-                w_mut.rect.x = (cx - wm.win_drag_off_x).clamp(-(ww / 2), wa.w - 60);
-                w_mut.rect.y = (cy - wm.win_drag_off_y).clamp(0, wa.h - 32);
-
-                wm.snap_preview = if cy <= 4 {
-                    SnapMode::Top
-                } else if cx <= 8 {
-                    SnapMode::Left
-                } else if cx >= w - 8 {
-                    SnapMode::Right
-                } else {
-                    SnapMode::None
-                };
-            } else if let Some(slot) = wm.resizing_win {
-                let wa = wm.work_area();
-                let dx = cx - wm.resize_start_cx;
-                let dy = cy - wm.resize_start_cy;
-                let orig = wm.resize_orig_rect;
-                let w_mut = win_mut(slot);
-                if matches!(wm.resize_edge, ResizeEdge::Right | ResizeEdge::Corner) {
-                    w_mut.rect.w = (orig.w + dx).clamp(MIN_WIN_W, (wa.w - orig.x).max(MIN_WIN_W));
-                }
-                if matches!(wm.resize_edge, ResizeEdge::Bottom | ResizeEdge::Corner) {
-                    w_mut.rect.h = (orig.h + dy).clamp(MIN_WIN_H, (wa.h - orig.y).max(MIN_WIN_H));
-                }
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // 4. Mouse Release (Double-Click Desktop Icon Launch or Commit Aero Snap)
-        // ---------------------------------------------------------------------
-        if left_released {
-            if let Some(ic_idx) = wm.dragging_icon {
-                if !wm.icon_moved {
-                    let is_dbl = wm.last_icon_click_idx == Some(ic_idx)
-                        && frame_idx.saturating_sub(wm.last_icon_click_frame) <= 45;
-                    if is_dbl {
-                        wm.last_icon_click_idx = None;
-                        let action = wm.icons[ic_idx].action;
-                        launch_icon_action(wm, action, &mut volume, mod_cap, net_sock_cap);
-                    } else {
-                        wm.last_icon_click_idx = Some(ic_idx);
-                        wm.last_icon_click_frame = frame_idx;
-                    }
-                }
-                wm.dragging_icon = None;
-            }
-            if let Some(slot) = wm.dragging_win {
-                if wm.snap_preview != SnapMode::None {
-                    wm.apply_snap(slot, wm.snap_preview);
-                }
-                wm.dragging_win = None;
-                wm.snap_preview = SnapMode::None;
-            }
-            wm.resizing_win = None;
-            wm.resize_edge = ResizeEdge::None;
-        }
-
-        // Tick animations inside running VideoPlayer, Chrome CRB1 Bridge & OSK flash windows
-        osk::tick_osk_anim();
-        for i in 0..wm.z_count {
-            let slot = wm.z_order[i];
-            let wm_ref = win_mut(slot);
-            if wm_ref.active && !wm_ref.minimized && wm_ref.kind == WindowKind::VideoPlayer && wm_ref.app_playing {
-                wm_ref.app_tick = wm_ref.app_tick.wrapping_add(1);
-            }
-            if wm_ref.active && !wm_ref.minimized && wm_ref.kind == WindowKind::Chrome {
-                let ci = wm_ref.chrome_idx;
-                if ci >= 0 {
-                    let cs = crate::wm::chrome_mut(ci as usize);
-                    let at = cs.active_tab;
-                    if cs.tabs[at].bridge_mode {
-                        cs.bridge_frames = cs.bridge_frames.wrapping_add(1);
-                    }
-                }
-            }
-        }
-
-        // ---------------------------------------------------------------------
-        // 5. Render Windows 7 Aero Glass Desktop & Flip Scanout
-        // ---------------------------------------------------------------------
         let clock_ticks = sys_query_clock();
-        render_desktop_frame(&canvas, wm, &volume, cx, cy, left_down, clock_ticks, frame_idx);
-        let _ = sys_gpu_submit(ring_cap.handle);
 
-        frame_idx = frame_idx.wrapping_add(1);
+        let was_other_drag = wm.dragging_icon.is_some()
+            || wm.resizing_win.is_some()
+            || wm.drag_payload.active != 0;
+
+        let input_ui_changed = process_input_frame(
+            wm,
+            &batch.events[..batch.event_count],
+            cx,
+            cy,
+            left_down,
+            left_pressed,
+            left_released,
+            right_pressed,
+            middle_pressed,
+            clock_ticks,
+            &mut volume,
+            &handoff.hardware,
+            mod_cap,
+            power_cap,
+            net_sock_cap,
+            input_cap.map(|t| t.handle),
+        );
+
+        let cursor_shape = compute_cursor_shape(wm, cx, cy);
+        let hover_target = compute_hover_target(wm, cx, cy);
+        let cursor_shape_changed = cursor_shape != prev_cursor_shape;
+        let hover_changed = hover_target != prev_hover_target;
+
+        // During WindowDragging, only re-compose when the window actually moved (dead-zone passed)
+        // or a button/snap state changed; ignore micro-moves while clamped/stationary.
+        if input_ui_changed
+            || buttons_changed
+            || wm.damage.is_dirty()
+            || (wm.dragging_win.is_none() && hover_changed)
+            || (left_down && cursor_moved && was_other_drag)
+        {
+            scene_dirty = true;
+        }
+
+        if wm.dragging_win.is_none() && tick_window_animations(wm) {
+            scene_dirty = true;
+        }
+
+        // Defer 1Hz taskbar clock redraw while dragging to avoid mid-drag full-screen clears
+        let clock_sec = clock_ticks / 100;
+        if wm.dragging_win.is_none() && clock_sec != prev_clock_sec {
+            prev_clock_sec = clock_sec;
+            scene_dirty = true;
+        }
+
+        if scene_dirty {
+            render_desktop_frame(
+                &canvas,
+                wm,
+                &volume,
+                cx,
+                cy,
+                left_down,
+                cursor_shape,
+                clock_ticks,
+                frame_idx,
+            );
+            let _ = sys_gpu_submit(ring_cap.handle);
+            frame_idx = frame_idx.wrapping_add(1);
+        } else if (cursor_moved || cursor_shape_changed) && !gdi.has_hw_cursor() {
+            // GOP software cursor fast path: restore old 12x16 patch and draw only new cursor tiles
+            canvas.push(AsutraGpuCommand::draw_cursor_shaped(
+                cx,
+                cy,
+                if left_down { 0xFF38_BDF8 } else { 0xFFF8_FAFC },
+                0xFF0F_172A,
+                cursor_shape,
+            ));
+            canvas.push(AsutraGpuCommand::present_flip(frame_idx + 1));
+            let _ = sys_gpu_submit(ring_cap.handle);
+        }
+
+        let poll_gdi_events = scene_dirty || (loop_idx % 60 == 0);
+        if scene_dirty || cursor_moved || cursor_shape_changed || poll_gdi_events {
+            commit_gdi_compositor_pass(
+                &mut gdi,
+                wm,
+                cx,
+                cy,
+                left_down,
+                scene_dirty,
+                cursor_moved || cursor_shape_changed,
+                poll_gdi_events,
+            );
+            if scene_dirty {
+                wm.damage.clear();
+                wm.drag_union_dirty = None;
+            }
+        }
+
+        prev_cx = cx;
+        prev_cy = cy;
+        prev_cursor_shape = cursor_shape;
+        prev_hover_target = hover_target;
+        loop_idx = loop_idx.wrapping_add(1);
         sys_yield();
     }
-}
-
-fn handle_taskbar_press(
-    wm: &mut WindowManager,
-    cx: i32,
-    cy: i32,
-    volume: &mut GuiVfsClient,
-    mod_cap: Option<u64>,
-    net_sock_cap: Option<u64>,
-) {
-    if wm.taskbar_start_orb_rect().contains(cx, cy) {
-        wm.start_menu_open = !wm.start_menu_open;
-        return;
-    }
-    if wm.taskbar_chrome_dock_rect().contains(cx, cy) {
-        wm.start_menu_open = false;
-        launch_chrome_window(wm, b"https://abanto.local/", volume, mod_cap, net_sock_cap);
-        return;
-    }
-    if wm.taskbar_kb_rect().contains(cx, cy) {
-        wm.start_menu_open = false;
-        launch_icon_action(wm, IconAction::Keyboard, volume, mod_cap, net_sock_cap);
-        return;
-    }
-    if wm.taskbar_show_desktop_rect().contains(cx, cy) {
-        wm.toggle_show_desktop();
-        return;
-    }
-
-    let focused = wm.focused_window();
-    let mut total = 0usize;
-    for i in 0..wm.z_count {
-        if win_ref(wm.z_order[i]).active {
-            total += 1;
-        }
-    }
-
-    let mut vis_i = 0usize;
-    for slot in 0..MAX_WINDOWS {
-        let win = win_ref(slot);
-        if !win.active {
-            continue;
-        }
-        let br = wm.taskbar_button_rect(vis_i, total);
-        vis_i += 1;
-        if br.contains(cx, cy) {
-            wm.start_menu_open = false;
-            if focused == Some(slot) && !win.minimized {
-                win_mut(slot).minimized = true;
-            } else {
-                wm.bring_to_front(slot);
-            }
-            return;
-        }
-    }
-    wm.start_menu_open = false;
-}
-
-fn handle_start_menu_click(
-    wm: &mut WindowManager,
-    cx: i32,
-    cy: i32,
-    volume: &mut GuiVfsClient,
-    mod_cap: Option<u64>,
-    power_cap: Option<u64>,
-    net_sock_cap: Option<u64>,
-) {
-    let sm = wm.start_menu_rect();
-    let left_w = 236;
-    let actions: [IconAction; 8] = [
-        IconAction::Chrome,
-        IconAction::Terminal,
-        IconAction::Explorer,
-        IconAction::ApmCenter,
-        IconAction::Keyboard,
-        IconAction::Firefox,
-        IconAction::VideoPlayer,
-        IconAction::DeviceManager,
-    ];
-    for (i, &act) in actions.iter().enumerate() {
-        let ay = sm.y + 40 + (i as i32) * 42;
-        let r = Rect {
-            x: sm.x + 14,
-            y: ay,
-            w: left_w - 12,
-            h: 36,
-        };
-        if r.contains(cx, cy) {
-            launch_icon_action(wm, act, volume, mod_cap, net_sock_cap);
-            wm.start_menu_open = false;
-            return;
-        }
-    }
-
-    let rx = sm.x + left_w + 16;
-    let rw = sm.w - left_w - 24;
-    let links: [&[u8]; 5] = [
-        URI_USERS_ROOT,
-        URI_APPS,
-        URI_SAMPLES,
-        URI_SYSTEM_DRIVERS,
-        URI_USB0_ROOT,
-    ];
-    for (i, &uri) in links.iter().enumerate() {
-        let ly = sm.y + 44 + (i as i32) * 34;
-        if ly + 28 > sm.y + sm.h - 104 {
-            break;
-        }
-        let r = Rect { x: rx, y: ly, w: rw, h: 28 };
-        if r.contains(cx, cy) {
-            launch_explorer_at(wm, uri, volume);
-            wm.start_menu_open = false;
-            return;
-        }
-    }
-
-    let py_top = sm.y + sm.h - 94;
-    let btn_sleep = Rect { x: rx, y: py_top, w: rw, h: 26 };
-    let btn_restart = Rect { x: rx, y: py_top + 30, w: rw, h: 26 };
-    let btn_off = Rect { x: rx, y: py_top + 60, w: rw, h: 26 };
-
-    if btn_sleep.contains(cx, cy) {
-        wm.start_menu_open = false;
-        dispatch_power_action(power_cap, volume, POWER_MODE_SLEEP, wm);
-    } else if btn_restart.contains(cx, cy) {
-        wm.start_menu_open = false;
-        dispatch_power_action(power_cap, volume, POWER_MODE_RESTART, wm);
-    } else if btn_off.contains(cx, cy) {
-        wm.start_menu_open = false;
-        dispatch_power_action(power_cap, volume, POWER_MODE_OFF, wm);
-    }
-}
-
-fn handle_window_press(
-    wm: &mut WindowManager,
-    slot: usize,
-    cx: i32,
-    cy: i32,
-    frame_idx: u64,
-    volume: &mut GuiVfsClient,
-    mod_cap: Option<u64>,
-    net_sock_cap: Option<u64>,
-    input_cap: Option<u64>,
-) {
-    let r = win_ref(slot).rect;
-
-    if r.btn_close().contains(cx, cy) {
-        wm.close_window(slot);
-        return;
-    }
-    if r.btn_max().contains(cx, cy) {
-        wm.toggle_maximize(slot);
-        return;
-    }
-    if r.btn_min().contains(cx, cy) {
-        win_mut(slot).minimized = true;
-        return;
-    }
-
-    if !win_ref(slot).maximized {
-        let edge = if r.resize_corner().contains(cx, cy) {
-            ResizeEdge::Corner
-        } else if r.resize_right().contains(cx, cy) {
-            ResizeEdge::Right
-        } else if r.resize_bottom().contains(cx, cy) {
-            ResizeEdge::Bottom
-        } else {
-            ResizeEdge::None
-        };
-        if edge != ResizeEdge::None {
-            wm.resizing_win = Some(slot);
-            wm.resize_edge = edge;
-            wm.resize_orig_rect = r;
-            wm.resize_start_cx = cx;
-            wm.resize_start_cy = cy;
-            return;
-        }
-    }
-
-    if r.title_bar().contains(cx, cy) {
-        let is_dbl = wm.last_title_click_win == Some(slot)
-            && frame_idx.saturating_sub(wm.last_title_click_frame) <= 35;
-        if is_dbl {
-            wm.last_title_click_win = None;
-            wm.toggle_maximize(slot);
-        } else {
-            wm.last_title_click_win = Some(slot);
-            wm.last_title_click_frame = frame_idx;
-            wm.dragging_win = Some(slot);
-            wm.win_drag_off_x = cx - r.x;
-            wm.win_drag_off_y = cy - r.y;
-        }
-        return;
-    }
-
-    match win_ref(slot).kind {
-        WindowKind::Explorer => handle_explorer_click(slot, cx, cy, frame_idx, wm, volume, mod_cap, net_sock_cap),
-        WindowKind::ApmCenter => handle_apm_click(slot, cx, cy, wm, volume, mod_cap, net_sock_cap),
-        WindowKind::Chrome => handle_chrome_click(slot, cx, cy, net_sock_cap),
-        WindowKind::Keyboard => osk::handle_osk_click(slot, cx, cy, wm, volume, input_cap),
-        WindowKind::Firefox | WindowKind::VideoPlayer => handle_aep_window_click(slot, cx, cy, volume),
-        _ => {}
-    }
-}
-
-fn handle_desktop_icon_press(wm: &mut WindowManager, cx: i32, cy: i32) {
-    for (i, icon) in wm.icons.iter().enumerate() {
-        if icon.rect().contains(cx, cy) {
-            wm.selected_icon = Some(i);
-            wm.dragging_icon = Some(i);
-            wm.icon_drag_off_x = cx - icon.x;
-            wm.icon_drag_off_y = cy - icon.y;
-            wm.icon_press_cx = cx;
-            wm.icon_press_cy = cy;
-            wm.icon_moved = false;
-            return;
-        }
-    }
-    wm.selected_icon = None;
 }
